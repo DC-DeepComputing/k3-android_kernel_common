@@ -2,7 +2,11 @@
 menu "Generic Driver Options"
 
 config AUXILIARY_BUS
-	bool
+	bool "Auxiliary bus support (for vendor modules)"
+	help
+	  Provide auxiliary_device infrastructure. Required by stock
+	  vendor modules (e.g. spacemit-ccu.ko) built against the
+	  SpacemiT GKI kernel.
 
 config UEVENT_HELPER
 	bool "Support for uevent helper"

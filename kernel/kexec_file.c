@@ -24,9 +24,11 @@
 #include <linux/elfcore.h>
 #include <linux/kernel.h>
 #include <linux/kernel_read_file.h>
+#include <linux/module_signature.h>
 #include <linux/syscalls.h>
 #include <linux/vmalloc.h>
 #include <linux/dma-map-ops.h>
+#include <linux/multikernel.h>
 #include "kexec_internal.h"
 
 #ifdef CONFIG_KEXEC_SIG
@@ -99,10 +101,33 @@ int kexec_image_post_load_cleanup_default(struct kimage *image)
 	return image->fops->cleanup(image->image_loader_data);
 }
 
+void kimage_file_free_cmdline(struct kimage *image)
+{
+	kfree(image->cmdline_buf);
+	image->cmdline_buf = NULL;
+}
+
+/* The command line without its terminating NUL, or NULL if there is none */
+const char *kimage_file_cmdline(struct kimage *image, unsigned long *len)
+{
+	unsigned long n = image->cmdline_buf_len;
+
+	if (!image->cmdline_buf || !n)
+		return NULL;
+	if (image->cmdline_buf[n - 1] == '\0')
+		n--;
+	if (!n)
+		return NULL;
+	*len = n;
+	return image->cmdline_buf;
+}
+
 /*
  * Free up memory used by kernel, initrd, and command line. This is temporary
  * memory allocation which is not needed any more after these buffers have
  * been loaded into separate segments and have been copied elsewhere.
+ *
+ * Note: cmdline_buf is kept so it can be displayed in /proc/kimage.
  */
 void kimage_file_post_load_cleanup(struct kimage *image)
 {
@@ -113,9 +138,6 @@ void kimage_file_post_load_cleanup(struct kimage *image)
 
 	vfree(image->initrd_buf);
 	image->initrd_buf = NULL;
-
-	kfree(image->cmdline_buf);
-	image->cmdline_buf = NULL;
 
 	vfree(pi->purgatory_buf);
 	pi->purgatory_buf = NULL;
@@ -155,6 +177,49 @@ int kexec_kernel_verify_pe_sig(const char *kernel, unsigned long kernel_len)
 		ret = verify_pefile_signature(kernel, kernel_len,
 					      VERIFY_USE_PLATFORM_KEYRING,
 					      VERIFYING_KEXEC_PE_SIGNATURE);
+	}
+	return ret;
+}
+#endif
+
+#ifdef CONFIG_KEXEC_VMLINUX_VERIFY_SIG
+/*
+ * Verify a PKCS#7 signature appended to a kernel image in the module
+ * signature format, as produced by scripts/sign-file. This is for images
+ * with no PE wrapper to carry a signature, such as an ELF vmlinux.
+ */
+int kexec_kernel_verify_appended_sig(const char *kernel, unsigned long kernel_len)
+{
+	const unsigned long marker_len = sizeof(MODULE_SIG_STRING) - 1;
+	struct module_signature ms;
+	unsigned long sig_len;
+	int ret;
+
+	if (kernel_len <= marker_len + sizeof(ms))
+		return -ENODATA;
+	if (memcmp(kernel + kernel_len - marker_len, MODULE_SIG_STRING, marker_len))
+		return -ENODATA;
+	kernel_len -= marker_len;
+
+	memcpy(&ms, kernel + kernel_len - sizeof(ms), sizeof(ms));
+	ret = mod_check_sig(&ms, kernel_len, "kexec image");
+	if (ret)
+		return ret;
+
+	sig_len = be32_to_cpu(ms.sig_len);
+	kernel_len -= sizeof(ms) + sig_len;
+
+	ret = verify_pkcs7_signature(kernel, kernel_len,
+				     kernel + kernel_len, sig_len,
+				     VERIFY_USE_SECONDARY_KEYRING,
+				     VERIFYING_MODULE_SIGNATURE,
+				     NULL, NULL);
+	if (ret == -ENOKEY && IS_ENABLED(CONFIG_INTEGRITY_PLATFORM_KEYRING)) {
+		ret = verify_pkcs7_signature(kernel, kernel_len,
+					     kernel + kernel_len, sig_len,
+					     VERIFY_USE_PLATFORM_KEYRING,
+					     VERIFYING_MODULE_SIGNATURE,
+					     NULL, NULL);
 	}
 	return ret;
 }
@@ -204,7 +269,10 @@ kimage_validate_signature(struct kimage *image)
 static int kexec_post_load(struct kimage *image, unsigned long flags)
 {
 #ifdef CONFIG_IMA_KEXEC
-	if (!(flags & KEXEC_FILE_ON_CRASH))
+	/*
+	 * Skip IMA measurements for multikernel for now.
+	 */
+	if (!(flags & (KEXEC_FILE_ON_CRASH | KEXEC_FILE_MULTIKERNEL)))
 		ima_kexec_post_load(image);
 #endif
 	return machine_kexec_post_load(image);
@@ -277,13 +345,29 @@ kimage_file_prepare_segments(struct kimage *image, int kernel_fd, int initrd_fd,
 				  image->cmdline_buf_len - 1);
 	}
 
-	/* IMA needs to pass the measurement list to the next kernel. */
-	ima_add_kexec_buffer(image);
+	/*
+	 * IMA needs to pass the measurement list to the next kernel.
+	 *
+	 * A spawn kernel is not a successor of this one: it does not inherit
+	 * the host's TPM state and never consumes the list. IMA reserves that
+	 * segment without a source buffer and fills it from a reboot notifier,
+	 * so leaving it in place would also hand the re-spawn path a segment
+	 * it cannot re-copy.
+	 */
+	if (image->type != KEXEC_TYPE_MULTIKERNEL)
+		ima_add_kexec_buffer(image);
 
-	/* If KHO is active, add its images to the list */
-	ret = kho_fill_kimage(image);
-	if (ret)
-		goto out;
+	/*
+	 * If KHO is active, add its images to the list.
+	 *
+	 * Not for a spawn kernel: the scratch areas and the preserved memory
+	 * it would be told about lie in the host's memory, outside its own.
+	 */
+	if (image->type != KEXEC_TYPE_MULTIKERNEL) {
+		ret = kho_fill_kimage(image);
+		if (ret)
+			goto out;
+	}
 
 	/* Call image load handler */
 	ldata = kexec_image_load_default(image);
@@ -304,15 +388,18 @@ out:
 static int
 kimage_file_alloc_init(struct kimage **rimage, int kernel_fd,
 		       int initrd_fd, const char __user *cmdline_ptr,
-		       unsigned long cmdline_len, unsigned long flags)
+		       unsigned long cmdline_len, unsigned long flags,
+		       struct mk_instance *instance)
 {
 	int ret;
 	struct kimage *image;
 	bool kexec_on_panic = flags & KEXEC_FILE_ON_CRASH;
 
 	image = do_kimage_alloc_init();
-	if (!image)
+	if (!image) {
+		mk_instance_put(instance);
 		return -ENOMEM;
+	}
 
 	kexec_file_dbg_print = !!(flags & KEXEC_FILE_DEBUG);
 	image->file_mode = 1;
@@ -322,8 +409,23 @@ kimage_file_alloc_init(struct kimage **rimage, int kernel_fd,
 		/* Enable special crash kernel control page alloc policy. */
 		image->control_page = crashk_res.start;
 		image->type = KEXEC_TYPE_CRASH;
-	}
+	} else
 #endif
+	if (instance) {
+		int mk_id = KEXEC_FILE_GET_MK_ID(flags);
+
+		image->type = KEXEC_TYPE_MULTIKERNEL;
+
+		pr_info("kexec_file_load: multikernel load - flags=0x%lx, extracted mk_id=%d\n",
+			flags, mk_id);
+
+		image->mk_instance = instance;
+		image->mk_id = mk_id;
+
+		ret = mk_instance_alloc_boot_pages(instance);
+		if (ret)
+			goto out_free_image;
+	}
 
 	ret = kimage_file_prepare_segments(image, kernel_fd, initrd_fd,
 					   cmdline_ptr, cmdline_len, flags);
@@ -357,6 +459,8 @@ out_free_control_pages:
 out_free_post_load_bufs:
 	kimage_file_post_load_cleanup(image);
 out_free_image:
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		kimage_free_multikernel(image);
 	kfree(image);
 	return ret;
 }
@@ -368,6 +472,7 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 	int image_type = (flags & KEXEC_FILE_ON_CRASH) ?
 			 KEXEC_TYPE_CRASH : KEXEC_TYPE_DEFAULT;
 	struct kimage **dest_image, *image;
+	struct mk_instance *instance = NULL;
 	int ret = 0, i;
 
 	/* We only trust the superuser with rebooting the system. */
@@ -378,10 +483,57 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 	if (flags != (flags & KEXEC_FILE_FLAGS))
 		return -EINVAL;
 
+	/* A multikernel image is never a crash kernel */
+	if ((flags & KEXEC_FILE_MULTIKERNEL) && (flags & KEXEC_FILE_ON_CRASH))
+		return -EINVAL;
+
 	image = NULL;
 
 	if (!kexec_trylock())
 		return -EBUSY;
+
+	if (flags & KEXEC_FILE_MULTIKERNEL) {
+		int mk_id = KEXEC_FILE_GET_MK_ID(flags);
+
+		if (mk_id <= 0) {
+			pr_err("Invalid multikernel ID %d\n", mk_id);
+			ret = -EINVAL;
+			goto out;
+		}
+
+		if (flags & KEXEC_FILE_UNLOAD) {
+			struct kimage *mk_image;
+
+			mk_image = kimage_find_by_id(mk_id);
+			if (!mk_image) {
+				pr_err("No loaded kernel found for multikernel instance %d\n", mk_id);
+				ret = -ENOENT;
+				goto out;
+			}
+
+			pr_info("Unloading kernel from multikernel instance %d\n", mk_id);
+			kimage_remove_from_list(mk_image);
+			image = mk_image;
+			ret = 0;
+			goto out;
+		} else {
+			instance = mk_instance_find(mk_id);
+			if (!instance) {
+				pr_err("No multikernel instance found with ID %d\n", mk_id);
+				ret = -ENOENT;
+				goto out;
+			}
+
+			if (instance->kimage) {
+				pr_err("Multikernel instance %d already has an associated kimage\n", mk_id);
+				mk_instance_put(instance);
+				ret = -EBUSY;
+				goto out;
+			}
+		}
+	} else if (flags & KEXEC_FILE_UNLOAD) {
+		goto exchange;
+	}
 
 #ifdef CONFIG_CRASH_DUMP
 	if (image_type == KEXEC_TYPE_CRASH) {
@@ -392,19 +544,22 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 #endif
 		dest_image = &kexec_image;
 
-	if (flags & KEXEC_FILE_UNLOAD)
-		goto exchange;
-
 	/*
 	 * In case of crash, new kernel gets loaded in reserved region. It is
 	 * same memory where old crash kernel might be loaded. Free any
 	 * current crash dump kernel before we corrupt it.
 	 */
-	if (flags & KEXEC_FILE_ON_CRASH)
-		kimage_free(xchg(&kexec_crash_image, NULL));
+	if (flags & KEXEC_FILE_ON_CRASH) {
+		struct kimage *old_crash_image = xchg(&kexec_crash_image, NULL);
+		if (old_crash_image) {
+			kimage_remove_from_list(old_crash_image);
+			kimage_free(old_crash_image);
+		}
+	}
 
+	/* Consumes the instance reference, on failure too */
 	ret = kimage_file_alloc_init(&image, kernel_fd, initrd_fd, cmdline_ptr,
-				     cmdline_len, flags);
+				     cmdline_len, flags, instance);
 	if (ret)
 		goto out;
 
@@ -434,8 +589,8 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 		struct kexec_segment *ksegment;
 
 		ksegment = &image->segment[i];
-		kexec_dprintk("segment[%d]: buf=0x%p bufsz=0x%zx mem=0x%lx memsz=0x%zx\n",
-			      i, ksegment->buf, ksegment->bufsz, ksegment->mem,
+		kexec_dprintk("segment[%d]: kbuf=0x%px buf=0x%p bufsz=0x%zx mem=0x%lx memsz=0x%zx\n",
+			      i, ksegment->kbuf, ksegment->buf, ksegment->bufsz, ksegment->mem,
 			      ksegment->memsz);
 
 		ret = kimage_load_segment(image, i);
@@ -455,9 +610,48 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 	 * Free up any temporary buffers allocated which are not needed
 	 * after image has been loaded
 	 */
-	kimage_file_post_load_cleanup(image);
+	/*
+	 * A multikernel instance is booted more than once and re-copies its
+	 * segments from these buffers on every spawn, so they have to live as
+	 * long as the image does. kimage_free() cleans up instead.
+	 */
+	if (image->type != KEXEC_TYPE_MULTIKERNEL)
+		kimage_file_post_load_cleanup(image);
+
+	if (image && image->type == KEXEC_TYPE_MULTIKERNEL) {
+		/* Publish only a complete image to exec, unload and IPI */
+		image->mk_instance->kimage = image;
+		image->mk_instance->ipi_data = phys_to_virt(image->mk_instance->ipi_phys);
+		mk_instance_set_state(image->mk_instance, MK_STATE_LOADED);
+		kimage_add_to_list(image);
+		image = NULL; /* Don't free the new image */
+		goto out;
+	}
+
 exchange:
-	image = xchg(dest_image, image);
+	if (image_type == KEXEC_TYPE_CRASH) {
+		struct kimage *old_image = xchg(&kexec_crash_image, image);
+		if (old_image) {
+			kimage_remove_from_list(old_image);
+			kimage_free(old_image);
+		}
+		if (image) {
+			kimage_add_to_list(image);
+			kimage_update_compat_pointers(image, KEXEC_TYPE_CRASH);
+		}
+		image = NULL; /* Don't free the new image */
+	} else {
+		struct kimage *old_image = xchg(&kexec_image, image);
+		if (old_image) {
+			kimage_remove_from_list(old_image);
+			kimage_free(old_image);
+		}
+		if (image) {
+			kimage_add_to_list(image);
+			kimage_update_compat_pointers(image, KEXEC_TYPE_DEFAULT);
+		}
+		image = NULL; /* Don't free the new image */
+	}
 out:
 #ifdef CONFIG_CRASH_DUMP
 	if ((flags & KEXEC_FILE_ON_CRASH) && kexec_crash_image)
@@ -704,6 +898,64 @@ static int kexec_alloc_contig(struct kexec_buf *kbuf)
 	return 0;
 }
 
+static int kexec_alloc_multikernel(struct kexec_buf *kbuf)
+{
+	void *virt_addr;
+	phys_addr_t phys_addr;
+
+	pr_info("kexec_alloc_multikernel: called for segment size=0x%lx, buf_min=0x%lx, buf_max=0x%lx, align=0x%lx\n",
+		kbuf->memsz, kbuf->buf_min, kbuf->buf_max, kbuf->buf_align);
+
+	virt_addr = mk_kimage_alloc(kbuf->image, kbuf->memsz, kbuf->buf_align,
+				    kbuf->buf_min, kbuf->buf_max);
+	if (!virt_addr) {
+		pr_info("Failed to allocate %lu bytes from multikernel instance pool (align=0x%lx, min=0x%lx, max=0x%lx)\n",
+			kbuf->memsz, kbuf->buf_align, kbuf->buf_min, kbuf->buf_max);
+		return -ENOMEM;
+	}
+
+	phys_addr = virt_to_phys(virt_addr);
+
+	if (kimage_is_destination_range(kbuf->image, phys_addr, phys_addr + kbuf->memsz - 1)) {
+		pr_info("Multikernel allocation conflicts with existing segments: 0x%llx+0x%lx\n",
+			 (unsigned long long)phys_addr, kbuf->memsz);
+		mk_kimage_free(kbuf->image, virt_addr, kbuf->memsz);
+		return -EBUSY;
+	}
+
+	/*
+	 * Only pick the destination here. The caller's buffer stays the
+	 * source, and kimage_load_segment() copies it in, exactly like
+	 * ordinary kexec. Keeping the two apart is what lets an instance be
+	 * booted more than once: booting consumes the destination copy, so
+	 * every spawn re-runs the copy from the pristine source.
+	 */
+	kbuf->mem = phys_addr;
+
+	pr_info("Allocated %lu bytes from multikernel pool at 0x%llx\n",
+		 kbuf->memsz, (unsigned long long)phys_addr);
+
+	return 0;
+}
+
+/**
+ * kexec_drop_segments - drop the segments added after the first @nr
+ * @image: image whose segments to drop
+ * @nr: number of segments to keep
+ *
+ * For an arch that unwinds a placement to retry it elsewhere. A multikernel
+ * segment's destination was taken from the instance pool and goes back to it.
+ */
+void kexec_drop_segments(struct kimage *image, unsigned long nr)
+{
+	while (image->nr_segments > nr) {
+		struct kexec_segment *seg = &image->segment[--image->nr_segments];
+
+		if (image->type == KEXEC_TYPE_MULTIKERNEL)
+			mk_kimage_free(image, phys_to_virt(seg->mem), seg->memsz);
+	}
+}
+
 /**
  * kexec_locate_mem_hole - find free memory for the purgatory or the next kernel
  * @kbuf:	Parameters for the memory search.
@@ -716,9 +968,22 @@ int kexec_locate_mem_hole(struct kexec_buf *kbuf)
 {
 	int ret;
 
+	pr_info("kexec_locate_mem_hole: called for segment size=0x%lx, mem=0x%lx, image_type=%d\n",
+		kbuf->memsz, kbuf->mem, kbuf->image->type);
+
 	/* Arch knows where to place */
-	if (kbuf->mem != KEXEC_BUF_MEM_UNKNOWN)
+	if (kbuf->mem != KEXEC_BUF_MEM_UNKNOWN) {
+		pr_info("kexec_locate_mem_hole: memory already specified (0x%lx), skipping allocation\n", kbuf->mem);
 		return 0;
+	}
+
+	if (kbuf->image->type == KEXEC_TYPE_MULTIKERNEL) {
+		ret = kexec_alloc_multikernel(kbuf);
+		if (ret) {
+			pr_err("Multikernel allocation failed: cannot fall back to other memory sources\n");
+		}
+		return ret;
+	}
 
 	/*
 	 * If KHO is active, only use KHO scratch memory. All other memory
@@ -793,6 +1058,9 @@ int kexec_add_buffer(struct kexec_buf *kbuf)
 	ksegment->bufsz = kbuf->bufsz;
 	ksegment->mem = kbuf->mem;
 	ksegment->memsz = kbuf->memsz;
+	pr_info("kexec_add_buffer: segment[%lu] kbuf=0x%px bufsz=0x%zx mem=0x%lx memsz=0x%zx\n",
+		kbuf->image->nr_segments, ksegment->kbuf, ksegment->bufsz,
+		ksegment->mem, ksegment->memsz);
 	kbuf->image->segment_cma[kbuf->image->nr_segments] = kbuf->cma;
 	kbuf->image->nr_segments++;
 	return 0;
@@ -810,6 +1078,9 @@ static int kexec_calculate_store_digests(struct kimage *image)
 	struct purgatory_info *pi = &image->purgatory_info;
 
 	if (!IS_ENABLED(CONFIG_ARCH_SUPPORTS_KEXEC_PURGATORY))
+		return 0;
+
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
 		return 0;
 
 	zero_buf = __va(page_to_pfn(ZERO_PAGE(0)) << PAGE_SHIFT);

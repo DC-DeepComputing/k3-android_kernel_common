@@ -121,10 +121,94 @@ _X86_64_GKI_MODULES_LIST = [
     "drivers/ptp/ptp_kvm.ko",
 ]
 
+# gki_defconfig (riscv64) does not enable CONFIG_POWER_SEQUENCING, so
+# pwrseq-core.ko is never built. Declaring it makes kernel_build fail with
+# "Unable to find drivers/power/sequencing/pwrseq-core.ko".
 _RISCV64_GKI_MODULES_LIST = [
     # keep sorted
-    "drivers/power/sequencing/pwrseq-core.ko",
 ]
+
+_K3_RISCV64_MODULES_LIST = [
+    "drivers/bluetooth/btintel.ko",
+    "drivers/bluetooth/btrtl.ko",
+    "drivers/bluetooth/btusb.ko",
+    "drivers/clk/spacemit/spacemit-ccu-k1.ko",
+    "drivers/clk/spacemit/spacemit-ccu-k3.ko",
+    "drivers/clk/spacemit/spacemit-ccu.ko",
+    "drivers/dma/adma-spacemit.ko",
+    "drivers/dma/mmp_pdma.ko",
+    "drivers/gpio/gpio-spacemit-k1.ko",
+    "drivers/gpu/drm/clients/drm_client_lib.ko",
+    "drivers/gpu/drm/drm_exec.ko",
+    "drivers/gpu/drm/drm_gpuvm.ko",
+    "drivers/gpu/drm/imagination/powervr.ko",
+    "drivers/gpu/drm/scheduler/gpu-sched.ko",
+    "drivers/gpu/drm/spacemit/spacemit-drm.ko",
+    "drivers/gpu/drm/spacemit/spacemit-inno-dp.ko",
+    "drivers/i2c/busses/i2c-k1.ko",
+    "drivers/i2c/busses/i2c-k1x.ko",
+    "drivers/media/platform/spacemit/camera/cam_ccic_v2.ko",
+    "drivers/media/platform/spacemit/camera/cam_cpp_v2.ko",
+    "drivers/media/platform/spacemit/camera/cam_isp_v2.ko",
+    "drivers/media/platform/spacemit/camera/cam_plat_v2.ko",
+    "drivers/media/platform/spacemit/camera/cam_sensor_v2.ko",
+    "drivers/media/platform/spacemit/camera/cam_vi_v2.ko",
+    "drivers/media/platform/spacemit/virtual_camera/svivi.ko",
+    "drivers/media/platform/spacemit/virtual_camera/vcam_dbg.ko",
+    "drivers/media/platform/spacemit/vpu_k1x/amvx.ko",
+    "drivers/mmc/host/sdhci-of-k1.ko",
+    "drivers/net/ethernet/spacemit/k1_emac.ko",
+    "drivers/net/ethernet/stmicro/stmmac/dwmac-generic.ko",
+    "drivers/net/ethernet/stmicro/stmmac/dwmac-spacemit.ko",
+    "drivers/net/ethernet/stmicro/stmmac/dwmac-sun55i.ko",
+    "drivers/net/ethernet/stmicro/stmmac/dwmac-sun8i.ko",
+    "drivers/net/ethernet/stmicro/stmmac/dwmac-sunxi.ko",
+    "drivers/net/ethernet/stmicro/stmmac/stmmac-platform.ko",
+    "drivers/net/ethernet/stmicro/stmmac/stmmac.ko",
+    "drivers/net/mdio/mdio-mux.ko",
+    "drivers/net/pcs/pcs_xpcs.ko",
+    "drivers/net/phy/phy_package.ko",
+    "drivers/net/phy/realtek/realtek.ko",
+    "drivers/net/wireless/realtek/rtw89/rtw89_8852b.ko",
+    "drivers/net/wireless/realtek/rtw89/rtw89_8852b_common.ko",
+    "drivers/net/wireless/realtek/rtw89/rtw89_8852be.ko",
+    "drivers/net/wireless/realtek/rtw89/rtw89_core.ko",
+    "drivers/net/wireless/realtek/rtw89/rtw89_pci.ko",
+    "drivers/nvmem/spacemit-efuse.ko",
+    "drivers/pci/controller/dwc/pcie-spacemit-k1.ko",
+    "drivers/phy/spacemit/phy-k3-pcie.ko",
+    "drivers/phy/spacemit/phy-k3-usb3.ko",
+    "drivers/phy/spacemit/phy-spacemit-k1x-combphy.ko",
+    "drivers/power/reset/spacemit-k1x-reboot.ko",
+    "drivers/pwm/pwm-dwc-k1pro.ko",
+    "drivers/regulator/spacemit-p1.ko",
+    "drivers/reset/spacemit/reset-spacemit-common.ko",
+    "drivers/reset/spacemit/reset-spacemit-k1.ko",
+    "drivers/reset/spacemit/reset-spacemit-k3.ko",
+    "drivers/soc/spacemit/ddr-bw/spacemit_ddrbw.ko",
+    "drivers/soc/spacemit/k1x-dma-range.ko",
+    "drivers/soc/spacemit/spacemit-socinfo.ko",
+    "drivers/soc/spacemit/v2d/v2d.ko",
+    "drivers/spi/k1x-spi.ko",
+    "drivers/spi/spi-k1x-qspi.ko",
+    "drivers/thermal/k1x-thermal.ko",
+    "drivers/ufs/host/ufs-spacemit.ko",
+    "drivers/usb/dwc3/dwc3-spacemit.ko",
+    "drivers/usb/gadget/udc/k1x_udc_core.ko",
+    "drivers/usb/host/ehci-k1x-ci.ko",
+    "drivers/usb/misc/onboard_usb_dev.ko",
+    "drivers/usb/phy/phy-k1x-ci-otg.ko",
+    "drivers/usb/phy/phy-k1x-ci-usb2.ko",
+    "drivers/usb/typec/fusb301.ko",
+    "net/rfkill/rfkill-gpio.ko",
+    "sound/soc/codecs/snd-soc-es8326.ko",
+    "sound/soc/generic/snd-soc-simple-card-utils.ko",
+    "sound/soc/generic/snd-soc-simple-card.ko",
+    "sound/soc/spacemit/snd-soc-k1-i2s.ko",
+    "sound/soc/spacemit/snd-soc-k3-ri2s.ko",
+
+]
+
 
 def _apply(map_each, lst):
     if not map_each:
@@ -359,3 +443,18 @@ def get_gki_kunit_modules(arch, page_size = None):
         arch,
         page_size,
     ))
+
+
+def get_k3_modules_list(arch = None, map_each = None):
+    """Provides the list of K3-specific kernel modules (beyond GKI and KUnit)."""
+    if arch != "riscv64":
+        return []
+    ret = list(_K3_RISCV64_MODULES_LIST)
+    if not map_each:
+        return ret
+    mapped = []
+    for e in ret:
+        v = map_each(e)
+        if v:
+            mapped.append(v)
+    return mapped

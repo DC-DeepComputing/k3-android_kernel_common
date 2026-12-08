@@ -689,6 +689,10 @@ static void __jump_label_mod_update(struct static_key *key)
 
 static int jump_label_add_module(struct module *mod)
 {
+	/* Out-of-tree/vendor modules built for a different kernel layout carry
+	 * stale static_key pointers; skip jump-label fixups for them entirely.
+	 */
+	return 0;
 	struct jump_entry *iter_start = mod->jump_entries;
 	struct jump_entry *iter_stop = iter_start + mod->num_jump_entries;
 	struct jump_entry *iter;

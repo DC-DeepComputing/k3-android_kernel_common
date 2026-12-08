@@ -13,6 +13,8 @@
 #include <linux/slab.h>
 #include <linux/fs.h>
 #include <linux/kexec.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/mutex.h>
 #include <linux/list.h>
 #include <linux/liveupdate.h>
@@ -41,11 +43,17 @@
 #include <linux/hugetlb.h>
 #include <linux/objtool.h>
 #include <linux/kmsg_dump.h>
+#include <linux/multikernel.h>
+#include <linux/kexec_handover.h>
 #include <linux/dma-map-ops.h>
 #include <linux/sysfs.h>
+#include <linux/memblock.h>
 
 #include <asm/page.h>
 #include <asm/sections.h>
+#ifdef CONFIG_X86
+#include <asm/bootparam.h>
+#endif
 
 #include "kexec_internal.h"
 
@@ -55,6 +63,10 @@ atomic_t __kexec_lock = ATOMIC_INIT(0);
 bool kexec_in_progress = false;
 
 bool kexec_file_dbg_print;
+
+/* Linked list of dynamically allocated kimages */
+static LIST_HEAD(kexec_image_list);
+static DEFINE_MUTEX(kexec_image_mutex);
 
 /*
  * When kexec transitions to the new kernel there is a one-to-one
@@ -247,6 +259,12 @@ struct kimage *do_kimage_alloc_init(void)
 
 	/* Initialize the list of unusable pages */
 	INIT_LIST_HEAD(&image->unusable_pages);
+
+	/* Initialize the list node for multikernel support */
+	INIT_LIST_HEAD(&image->list);
+
+	image->mk_id = 0;
+	image->mk_instance = NULL;
 
 #ifdef CONFIG_CRASH_HOTPLUG
 	image->hp_action = KEXEC_CRASH_HP_NONE;
@@ -460,7 +478,6 @@ static struct page *kimage_alloc_crash_control_pages(struct kimage *image,
 }
 #endif
 
-
 struct page *kimage_alloc_control_pages(struct kimage *image,
 					 unsigned int order)
 {
@@ -468,6 +485,7 @@ struct page *kimage_alloc_control_pages(struct kimage *image,
 
 	switch (image->type) {
 	case KEXEC_TYPE_DEFAULT:
+	case KEXEC_TYPE_MULTIKERNEL:
 		pages = kimage_alloc_normal_control_pages(image, order);
 		break;
 #ifdef CONFIG_CRASH_DUMP
@@ -572,6 +590,33 @@ static void kimage_free_cma(struct kimage *image)
 
 }
 
+/*
+ * Release what a multikernel image holds: its segments in the instance pool,
+ * its load-time buffers and its reference on the instance. Also unwinds a
+ * load that failed before the image was published.
+ */
+void kimage_free_multikernel(struct kimage *image)
+{
+	struct mk_instance *instance = image->mk_instance;
+	unsigned long i;
+
+	for (i = 0; i < image->nr_segments; i++)
+		mk_kimage_free(image, phys_to_virt(image->segment[i].mem),
+			       image->segment[i].memsz);
+
+	/* Load-time buffers were kept as the source for each spawn */
+	kimage_file_post_load_cleanup(image);
+
+	if (instance->kimage == image) {
+		/* No kernel left to read the ring */
+		instance->ipi_data = NULL;
+		instance->kimage = NULL;
+		mk_instance_set_state(instance, MK_STATE_READY);
+	}
+	mk_instance_put(instance);
+	image->mk_instance = NULL;
+}
+
 void kimage_free(struct kimage *image)
 {
 	kimage_entry_t *ptr, entry;
@@ -580,6 +625,16 @@ void kimage_free(struct kimage *image)
 	if (!image)
 		return;
 
+	/* Remove from linked list and update compatibility pointers */
+	kimage_remove_from_list(image);
+	if (image == kexec_image)
+		kimage_update_compat_pointers(NULL, KEXEC_TYPE_DEFAULT);
+	else if (image == kexec_crash_image)
+		kimage_update_compat_pointers(NULL, KEXEC_TYPE_CRASH);
+
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		kimage_free_multikernel(image);
+
 #ifdef CONFIG_CRASH_DUMP
 	if (image->vmcoreinfo_data_copy) {
 		crash_update_vmcoreinfo_safecopy(NULL);
@@ -587,22 +642,27 @@ void kimage_free(struct kimage *image)
 	}
 #endif
 
-	kimage_free_extra_pages(image);
-	for_each_kimage_entry(image, ptr, entry) {
-		if (entry & IND_INDIRECTION) {
-			/* Free the previous indirection page */
-			if (ind & IND_INDIRECTION)
-				kimage_free_entry(ind);
-			/* Save this indirection page until we are
-			 * done with it.
-			 */
-			ind = entry;
-		} else if (entry & IND_SOURCE)
-			kimage_free_entry(entry);
+	if (image->type != KEXEC_TYPE_MULTIKERNEL) {
+		kimage_free_extra_pages(image);
+		for_each_kimage_entry(image, ptr, entry) {
+			if (entry & IND_INDIRECTION) {
+				/* Free the previous indirection page */
+				if (ind & IND_INDIRECTION)
+					kimage_free_entry(ind);
+				/* Save this indirection page until we are
+				 * done with it.
+				 */
+				ind = entry;
+			} else if (entry & IND_SOURCE)
+				kimage_free_entry(entry);
+		}
+		/* Free the final indirection page */
+		if (ind & IND_INDIRECTION)
+			kimage_free_entry(ind);
+
+		/* Free CMA allocations */
+		kimage_free_cma(image);
 	}
-	/* Free the final indirection page */
-	if (ind & IND_INDIRECTION)
-		kimage_free_entry(ind);
 
 	/* Handle any machine specific cleanup */
 	machine_kexec_cleanup(image);
@@ -610,15 +670,14 @@ void kimage_free(struct kimage *image)
 	/* Free the kexec control pages... */
 	kimage_free_page_list(&image->control_pages);
 
-	/* Free CMA allocations */
-	kimage_free_cma(image);
-
 	/*
 	 * Free up any temporary buffers allocated. This might hit if
 	 * error occurred much later after buffer allocation.
 	 */
-	if (image->file_mode)
+	if (image->file_mode) {
+		kimage_file_free_cmdline(image);
 		kimage_file_post_load_cleanup(image);
+	}
 
 	kfree(image);
 }
@@ -934,6 +993,84 @@ out:
 }
 #endif
 
+static int kimage_load_multikernel_segment(struct kimage *image, int idx)
+{
+	/* For multikernel we simply copy the data from
+	 * user space to it's destination.
+	 * We do things a page at a time for the sake of kmap.
+	 */
+	struct kexec_segment *segment = &image->segment[idx];
+	unsigned long maddr;
+	size_t ubytes, mbytes;
+	int result;
+	unsigned char __user *buf = NULL;
+	unsigned char *kbuf = NULL;
+
+	result = 0;
+	if (image->file_mode)
+		kbuf = segment->kbuf;
+	else
+		buf = segment->buf;
+	ubytes = segment->bufsz;
+	mbytes = segment->memsz;
+	maddr = segment->mem;
+	pr_info("Loading multikernel segment: mem=0x%lx, memsz=0x%zx, kbuf=0x%px, buf=0x%px, bufsz=0x%zx, file_mode=%d\n",
+		maddr, mbytes, kbuf, buf, ubytes, image->file_mode);
+	while (mbytes) {
+		char *ptr;
+		size_t uchunk, mchunk;
+		unsigned long page_addr = maddr & PAGE_MASK;
+		unsigned long page_offset = maddr & ~PAGE_MASK;
+
+		/* Use memremap to map the physical address */
+		ptr = memremap(page_addr, PAGE_SIZE, MEMREMAP_WB);
+		if (!ptr) {
+			pr_err("Failed to memremap memory at 0x%lx\n", page_addr);
+			result = -ENOMEM;
+			goto out;
+		}
+
+		/* Adjust pointer to the offset within the page */
+		ptr += page_offset;
+
+		/* Calculate chunk sizes */
+		mchunk = min_t(size_t, mbytes, PAGE_SIZE - page_offset);
+		uchunk = min(ubytes, mchunk);
+
+		/* Zero the trailing part of the page if needed */
+		if (mchunk > uchunk) {
+			/* Zero the trailing part of the page */
+			memset(ptr + uchunk, 0, mchunk - uchunk);
+		}
+
+		if (uchunk) {
+			/* For file based kexec, source pages are in kernel memory */
+			if (image->file_mode)
+				memcpy(ptr, kbuf, uchunk);
+			else
+				result = copy_from_user(ptr, buf, uchunk);
+			ubytes -= uchunk;
+			if (image->file_mode)
+				kbuf += uchunk;
+			else
+				buf += uchunk;
+		}
+
+		/* Clean up */
+		memunmap(ptr - page_offset);
+		if (result) {
+			result = -EFAULT;
+			goto out;
+		}
+		maddr  += mchunk;
+		mbytes -= mchunk;
+
+		cond_resched();
+	}
+out:
+	return result;
+}
+
 int kimage_load_segment(struct kimage *image, int idx)
 {
 	int result = -ENOMEM;
@@ -947,6 +1084,9 @@ int kimage_load_segment(struct kimage *image, int idx)
 		result = kimage_load_crash_segment(image, idx);
 		break;
 #endif
+	case KEXEC_TYPE_MULTIKERNEL:
+		result = kimage_load_multikernel_segment(image, idx);
+		break;
 	}
 
 	return result;
@@ -1014,6 +1154,57 @@ void kimage_unmap_segment(void *segment_buffer)
 		vunmap(segment_buffer);
 }
 
+void kimage_add_to_list(struct kimage *image)
+{
+	mutex_lock(&kexec_image_mutex);
+	list_add_tail(&image->list, &kexec_image_list);
+	mutex_unlock(&kexec_image_mutex);
+}
+
+void kimage_remove_from_list(struct kimage *image)
+{
+	mutex_lock(&kexec_image_mutex);
+	if (!list_empty(&image->list))
+		list_del_init(&image->list);
+	mutex_unlock(&kexec_image_mutex);
+}
+
+struct kimage *kimage_find_by_type(int type)
+{
+	struct kimage *image;
+
+	mutex_lock(&kexec_image_mutex);
+	list_for_each_entry(image, &kexec_image_list, list) {
+		if (image->type == type) {
+			mutex_unlock(&kexec_image_mutex);
+			return image;
+		}
+	}
+	mutex_unlock(&kexec_image_mutex);
+	return NULL;
+}
+
+void kimage_update_compat_pointers(struct kimage *new_image, int type)
+{
+	mutex_lock(&kexec_image_mutex);
+	if (type == KEXEC_TYPE_CRASH) {
+		kexec_crash_image = new_image;
+	} else if (type == KEXEC_TYPE_DEFAULT) {
+		kexec_image = new_image;
+	}
+	mutex_unlock(&kexec_image_mutex);
+}
+
+void kimage_list_lock(void)
+{
+	mutex_lock(&kexec_image_mutex);
+}
+
+void kimage_list_unlock(void)
+{
+	mutex_unlock(&kexec_image_mutex);
+}
+
 struct kexec_load_limit {
 	/* Mutex protects the limit count. */
 	struct mutex mutex;
@@ -1030,9 +1221,64 @@ static struct kexec_load_limit load_limit_panic = {
 	.limit = -1,
 };
 
+/* Compatibility: maintain pointers to current default and crash images */
 struct kimage *kexec_image;
 struct kimage *kexec_crash_image;
 static int kexec_load_disabled;
+
+/*
+ * Proc interface for /proc/kimage
+ */
+static int kimage_proc_show(struct seq_file *m, void *v)
+{
+	struct kimage *image;
+	const char *type_names[] = {
+		[KEXEC_TYPE_DEFAULT] = "default",
+		[KEXEC_TYPE_CRASH] = "crash",
+		[KEXEC_TYPE_MULTIKERNEL] = "multikernel"
+	};
+
+	seq_printf(m, "MK_ID  Type        Start Address   Segments  Mode  Cmdline\n");
+	seq_printf(m, "-----  ----------  --------------  --------  ----  -------\n");
+
+	kimage_list_lock();
+	if (!list_empty(&kexec_image_list)) {
+		list_for_each_entry(image, &kexec_image_list, list) {
+			const char *type_name = "unknown";
+
+			if (image->type < ARRAY_SIZE(type_names) && type_names[image->type])
+				type_name = type_names[image->type];
+
+			seq_printf(m, "%5d  %-10s  0x%012lx  %8lu  %-4s  ",
+				image->mk_id, type_name, image->start, image->nr_segments,
+				image->file_mode ? "file" : "sys");
+
+			if (image->file_mode) {
+				unsigned long len;
+				const char *cmdline = kimage_file_cmdline(image, &len);
+
+				if (cmdline)
+					seq_printf(m, "\"%.*s\"", (int)len, cmdline);
+			}
+			seq_printf(m, "\n");
+		}
+	}
+	kimage_list_unlock();
+
+	return 0;
+}
+
+static int kimage_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, kimage_proc_show, NULL);
+}
+
+static const struct proc_ops kimage_proc_ops = {
+	.proc_open	= kimage_proc_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
 
 #ifdef CONFIG_SYSCTL
 static int kexec_limit_handler(const struct ctl_table *table, int write,
@@ -1104,6 +1350,21 @@ static int __init kexec_core_sysctl_init(void)
 }
 late_initcall(kexec_core_sysctl_init);
 #endif
+
+static int __init kimage_proc_init(void)
+{
+	struct proc_dir_entry *entry;
+
+	entry = proc_create("kimage", 0444, NULL, &kimage_proc_ops);
+	if (!entry) {
+		pr_err("Failed to create /proc/kimage\n");
+		return -ENOMEM;
+	}
+
+	pr_debug("Created /proc/kimage interface\n");
+	return 0;
+}
+late_initcall(kimage_proc_init);
 
 bool kexec_load_permitted(int kexec_image_type)
 {
@@ -1373,3 +1634,111 @@ kset_exit:
 }
 
 subsys_initcall(init_kexec_sysctl);
+
+#ifdef CONFIG_MULTIKERNEL
+/*
+ * Find a multikernel image by ID using mk_instance lookup
+ */
+struct kimage *kimage_find_by_id(int mk_id)
+{
+	struct mk_instance *instance;
+	struct kimage *image = NULL;
+
+	if (mk_id <= 0)
+		return NULL;
+
+	/* Use mk_instance system to find the associated kimage */
+	instance = mk_instance_find(mk_id);
+	if (instance) {
+		image = instance->kimage;
+		mk_instance_put(instance); /* Release reference from find */
+	}
+
+	return image;
+}
+
+int multikernel_kexec_by_id(int mk_id)
+{
+	struct kimage *mk_image;
+	struct mk_instance *instance;
+	int cpu = -1;
+	int i, rc;
+
+	if (!kexec_trylock())
+		return -EBUSY;
+
+	mk_image = kimage_find_by_id(mk_id);
+	if (!mk_image) {
+		pr_err("No multikernel image found with ID %d\n", mk_id);
+		rc = -EINVAL;
+		goto unlock;
+	}
+
+	instance = mk_image->mk_instance;
+	if (!mk_cpu_set_empty(instance->cpus)) {
+		mk_phys_cpu_t phys_cpu = mk_cpu_set_first(instance->cpus);
+
+		/* Only a CPU this kernel booted has a logical number */
+		cpu = arch_cpu_from_physical_id(phys_cpu);
+		if (cpu < 0 && !mk_arch_cpu_unclaimed(phys_cpu)) {
+			pr_err("Physical CPU %llu not found in logical CPU map\n", phys_cpu);
+			rc = -EINVAL;
+			goto unlock;
+		}
+		pr_info("multikernel kexec: using physical CPU %llu (logical %d), %u CPUs assigned\n",
+			phys_cpu, cpu, mk_cpu_set_count(instance->cpus));
+	} else {
+		pr_err("No CPU assignment found for multikernel instance %d - CPU assignment is required\n",
+		       mk_id);
+		rc = -EINVAL;
+		goto unlock;
+	}
+
+	/*
+	 * Every CPU of a previous run must be parked before the image is
+	 * rewritten underneath it. A CPU still executing the old image
+	 * when it is overwritten faults with interrupts disabled and takes
+	 * the machine down, console included.
+	 */
+	rc = mk_instance_confirm_parked(instance);
+	if (rc) {
+		pr_err("Instance %d still has running CPUs, refusing to reload its image\n",
+		       mk_id);
+		goto unlock;
+	}
+
+	/*
+	 * Booting consumes the image: the spawn kernel writes its .data and
+	 * patches its own text, so the copy in instance memory is spent once
+	 * it has run. Re-copy it from the source buffers kept at load time,
+	 * so every spawn starts from a pristine kernel.
+	 */
+	for (i = 0; i < mk_image->nr_segments; i++) {
+		if (WARN_ON_ONCE(!mk_image->segment[i].kbuf)) {
+			pr_err("Instance %d segment %d lost its source buffer\n",
+			       mk_id, i);
+			rc = -EINVAL;
+			goto unlock;
+		}
+
+		rc = kimage_load_segment(mk_image, i);
+		if (rc) {
+			pr_err("Failed to reload segment %d of instance %d: %d\n",
+			       i, mk_id, rc);
+			goto unlock;
+		}
+	}
+
+	rc = mk_manifest_finalize(mk_image);
+	if (rc)
+		pr_warn("Manifest finalization failed: %d\n", rc);
+	else
+		pr_info("Manifest finalized for multikernel instance\n");
+
+	rc = mk_instance_start(instance, mk_image, cpu);
+
+unlock:
+	kexec_unlock();
+	return rc;
+}
+#endif /* CONFIG_MULTIKERNEL */
