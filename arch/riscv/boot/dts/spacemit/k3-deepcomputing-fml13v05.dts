@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/* Copyright (C) 2026 DeepComputing (HK) Limited */
+/*
+ * Android (RISE android-mainline-spacemit) variant of the FML13V05 DTS.
+ * The RISE K3 kernel still uses the pre-RVA23 SoC node names:
+ *   sdhci0        -> sdcard
+ *   usb2_phy      -> usb2_host_u2phy
+ *   usb3b/c/d     -> usb3_portb/c/d (portb nodes not present yet)
+ *   combophy      -> not present yet; usb3_port{c,d}_u3phy are used instead
+ * The upstream/mainline form of this DTS is kept next to this file.
+ */
+
+#include "k3.dtsi"
+#include "k3-pinctrl.dtsi"
+#include "k3-display.dtsi"
+#include <dt-bindings/pwm/pwm.h>
+
+/ {
+	model = "DeepComputing FML13V05";
+	compatible = "deepcomputing,fml13v05", "spacemit,k3";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0";
+	};
+
+	memory@100000000 {
+		device_type = "memory";
+		reg = <0x1 0x00000000 0x4 0x00000000>;
+	};
+
+	/*
+	 * Internal eDP panel power.  GPIO101 switches the panel rail and GPIO118
+	 * is the panel enable; both are the raw pin numbers the vendor BSP uses
+	 * for gpios-power / gpios-enable.  They are modelled as fixed regulators
+	 * because the inno-dp bridge hands panel power to panel-edp over the AUX
+	 * bus, and panel-edp needs the panel alive before it reads EDID over DP
+	 * AUX.  Both rails therefore stay on from boot.
+	 */
+	panel_vdd: regulator-panel-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "PANEL_VDD";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio 3 5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <20000>;
+	};
+
+	/*
+	 * The panel on this board is dimmed over DP AUX (DPCD), which panel-edp
+	 * exposes as "dp_aux_backlight".  This pwm-backlight node only describes
+	 * the PWM18 (pad 106) wiring and must stay disabled: drm_hwcomposer walks
+	 * /sys/class/backlight in lexical order and would otherwise bind to this
+	 * (non-functional) device instead of dp_aux_backlight.
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm18 0 20000 PWM_POLARITY_INVERTED>;
+		brightness-levels = <
+			  0  20  20  20  21  21  21  21
+			 22  22  22  22  23  23  23  24
+			 24  24  25  25  25  26  26  27
+			 27  28  28  29  29  30  30  31
+			 31  32  32  33  33  34  34  35
+			 36  36  37  38  38  39  40  41
+			 41  42  43  44  45  45  46  47
+			 48  49  50  51  52  53  54  55
+			 56  57  58  59  60  61  62  63
+			 64  65  67  68  69  70  72  73
+			 74  75  77  78  79  81  82  84
+			 85  87  88  90  91  93  94  96
+			 98  99 101 103 104 106 108 110
+			112 113 115 117 119 121 123 125
+			127 129 131 133 135 137 139 141
+			143 145 147 149 152 154 156 158
+			161 163 165 168 170 173 175 178
+			180 183 186 188 191 194 196 199
+			202 205 208 210 213 216 219 222
+			225 228 231 234 238 241 244 247
+			251 255
+		>;
+		default-brightness-level = <128>;
+		status = "disabled";
+	};
+
+	reg_aux_vcc5v: regulator-aux-vcc5v {
+		compatible = "regulator-fixed";
+		regulator-name = "AUX_VCC5V";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+	};
+
+	reg_wlan_3v3: regulator-wlan-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "WLAN_3V3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio 1 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	/*
+	 * M.2 WiFi enable line (RTL8852BE on the PCIe x1 slot, port E / pcie4).
+	 * rfkill-gpio drives WLAN_EN so the card powers up before PCIe link
+	 * training; the radio itself enumerates as a PCI device on pcie4.
+	 */
+	rfkill-pcie-wlan {
+		compatible = "rfkill-gpio";
+		label = "rfkill-pcie-wlan";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_en_cfg>;
+		radio-type = "wlan";
+		shutdown-gpios = <&gpio 1 3 GPIO_ACTIVE_HIGH>;
+	};
+
+	/*
+	 * Bluetooth enable line (Realtek RTL8852B, BT side of the combo).
+	 * The controller enumerates over USB (btusb); rfkill-gpio drives
+	 * BT_EN so the radio powers up.  Per the vendor K3 Pico-ITX BSP.
+	 */
+	rfkill-usb-bt {
+		compatible = "rfkill-gpio";
+		label = "rfkill-usb-bt";
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_en_cfg>;
+		radio-type = "bluetooth";
+		shutdown-gpios = <&gpio 0 30 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&pinctrl {
+	pwm18_2_cfg: pwm18-2-cfg {
+		pwm18-2-pins {
+			pinmux = <K3_PADCONF(106, 6)>;	/* pwm18 */
+
+			bias-pull-up;			/* normal pull-up */
+			drive-strength = <25>;		/* DS8 */
+			power-source = <3300>;
+		};
+	};
+};
+
+&i2c8 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c8_cfg>;
+	status = "okay";
+
+	pmic@41 {
+		compatible = "spacemit,p1";
+		reg = <0x41>;
+		interrupts = <64 IRQ_TYPE_LEVEL_HIGH>;
+		vin1-supply = <&reg_aux_vcc5v>;
+		vin2-supply = <&reg_aux_vcc5v>;
+		vin3-supply = <&reg_aux_vcc5v>;
+		vin4-supply = <&reg_aux_vcc5v>;
+		vin5-supply = <&reg_aux_vcc5v>;
+		vin6-supply = <&reg_aux_vcc5v>;
+		aldoin-supply = <&reg_aux_vcc5v>;
+		dldoin1-supply = <&buck4>;
+		dldoin2-supply = <&buck4>;
+
+		regulators {
+			buck1: buck1 {
+				regulator-min-microvolt = <1050000>;
+				regulator-max-microvolt = <1050000>;
+				regulator-ramp-delay = <5000>;
+				regulator-always-on;
+			};
+
+			buck2: buck2 {
+				regulator-min-microvolt = <1050000>;
+				regulator-max-microvolt = <1050000>;
+				regulator-ramp-delay = <5000>;
+				regulator-always-on;
+			};
+
+			buck3: buck3 {
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <800000>;
+				regulator-ramp-delay = <5000>;
+				regulator-always-on;
+			};
+
+			buck4: buck4 {
+				regulator-min-microvolt = <2100000>;
+				regulator-max-microvolt = <2100000>;
+				regulator-ramp-delay = <5000>;
+				regulator-always-on;
+			};
+
+			buck5: buck5 {
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-ramp-delay = <5000>;
+				regulator-always-on;
+			};
+
+			buck6: buck6 {
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <500000>;
+				regulator-ramp-delay = <5000>;
+				regulator-always-on;
+			};
+
+			aldo1: aldo1 {
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			aldo2: aldo2 {
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			aldo3: aldo3 {
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <3400000>;
+			};
+
+			aldo4: aldo4 {
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			dldo1: dldo1 {
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <1200000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			dldo2: dldo2 {
+				regulator-min-microvolt = <900000>;
+				regulator-max-microvolt = <900000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			dldo3: dldo3 {
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <800000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			dldo4: dldo4 {
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			dldo5: dldo5 {
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			dldo6: dldo6 {
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			dldo7: dldo7 {
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+		};
+	};
+};
+
+&uart0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart0_0_cfg>;
+	status = "okay";
+};
+
+/* DP1 is the external DisplayPort on USB-C port d. The display nodes are
+ * required here because k3.dtsi's sound-card-dp1 references &dp1. */
+&dpu1_crtc0 {
+	power-domains = <&power K3_PMU_LCD1_PWR_DOMAIN>;
+	status = "okay";
+};
+
+&dp1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&dp1_1_cfg>;
+	status = "okay";
+};
+
+&adma3 {
+	status = "okay";
+};
+
+&ri2s3 {
+	status = "okay";
+};
+
+&sound_card_dp1 {
+	status = "okay";
+};
+
+&pwm18 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pwm18_2_cfg>;
+	status = "okay";
+};
+
+/* eDP0 internal panel: DPU0 -> eDP0. The panel is enumerated over the AUX
+ * bus (generic "edp-panel", EDID-probed) and needs CONFIG_DRM_PANEL_EDP in
+ * the kernel. panel-edp owns the panel rails: PANEL_VDD is the
+ * "power-supply" and the enable line (pad 118) is "enable-gpios", so the
+ * driver sequences both instead of having them pinned on forever. */
+&dpu0_crtc0 {
+	power-domains = <&power K3_PMU_LCD0_PWR_DOMAIN>;
+	status = "okay";
+};
+
+&edp0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&dp0_1_cfg>;
+	status = "okay";
+
+	aux-bus {
+		panel {
+			compatible = "edp-panel";
+			power-supply = <&panel_vdd>;
+			enable-gpios = <&gpio 3 22 GPIO_ACTIVE_HIGH>;
+
+			/*
+			 * eDP HPD-IN is not wired on this board; the panel is
+			 * always present once the AUX bus is up.
+			 */
+			no-hpd;
+
+			port {
+				panel_in: endpoint {
+					remote-endpoint = <&edp0_out>;
+				};
+			};
+		};
+	};
+};
+
+&usb2_host_u2phy {
+	status = "okay";
+};
+
+&usb2_host {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	hub@1 {
+		compatible = "usb5e3,608";
+		reg = <1>;
+	};
+};
+
+/*
+ * USB3 port A (dwc3 @ 0xcad00000): dual-role, routed to the Type-C connector.
+ * Combo PHY (USB3 @ 0xcad30000/0xcad40000) also provides the Type-C
+ * orientation switch; USB2 PHY @ 0xcad20000.
+ */
+&usb3_porta_u2phy {
+	status = "okay";
+};
+
+&usb3_porta_u3phy {
+	/* dual-phy (USB3 SS vs DP) + orientation select from GPIO86 (SS_SW_3V3) */
+	pinctrl-names = "default";
+	pinctrl-0 = <&usb30_drd_dir_0_cfg>;
+	status = "okay";
+};
+
+&usb3_porta {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	vbus-supply = <&reg_aux_vcc5v>;
+	status = "okay";
+};
+
+&porta_role_switch {
+	remote-endpoint = <&fusb301_ep>;
+};
+
+/* USB3 port C and D exist in the RISE K3 dtsi with their own PHY nodes.
+ * Port B (mainline usb3b/combophy index 2) is not described there yet; it is
+ * part of the upstream SoC-node series and must be backported separately.
+ */
+&usb3_portc_u2phy {
+	status = "okay";
+};
+
+&usb3_portc_u3phy {
+	status = "okay";
+};
+
+&usb3_portc {
+	status = "okay";
+};
+
+&usb3_portd_u2phy {
+	status = "okay";
+};
+
+&usb3_portd_u3phy {
+	status = "okay";
+};
+
+&usb3_portd {
+	vbus-supply = <&reg_aux_vcc5v>;
+	status = "okay";
+};
+
+/*
+ * FUSB301 Type-C DRP port controller on i2c1 (USB-C connector).
+ * It manages USB data role + cable orientation only; the orientation switch
+ * lives in the USB3 port A combo PHY (spacemit,k3-typec-switch) and DisplayPort
+ * is driven directly by inno-dp (no DP mux through the FUSB301).
+ *
+ * The connector's data port is wired to the USB3 port A dwc3 role switch.
+ *
+ * The FUSB301 INT line is GPIO 2/21 (active-low), per the vendor K3 Pico-ITX
+ * BSP; without it the driver bails out with -ENODEV. &usb3_porta runs
+ * dr_mode = "otg" with usb-role-switch, so the FUSB301 flips dwc3 to
+ * peripheral (registers a UDC) when a host is attached -- enabling ADB.
+ */
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_3_cfg>;
+	status = "okay";
+
+	tcpc@25 {
+		compatible = "onsemi,fusb301";
+		reg = <0x25>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fusb301_cfg>;
+		irq-gpios = <&gpio 2 21 GPIO_ACTIVE_LOW>;
+		suspend-vbus-off;
+		wakeup-source;
+		status = "okay";
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			data-role = "dual";
+			power-role = "dual";
+			try-power-role = "sink";
+			typec-power-opmode = "default";
+			pd-disable;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					fusb301_ep: endpoint {
+						remote-endpoint = <&porta_role_switch>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/* microSD slot: CD is tied low on this board, hence broken-cd. Card VDD is a
+ * fixed always-on p3v3 rail (no vmmc-supply); aldo1 drives the IO voltage.
+ */
+&sdcard {
+	pinctrl-names = "default", "uhs";
+	pinctrl-0 = <&mmc1_cfg>;
+	pinctrl-1 = <&mmc1_uhs_cfg>;
+	bus-width = <4>;
+	broken-cd;
+	no-mmc;
+	no-sdio;
+	disable-wp;
+	cap-sd-highspeed;
+	vqmmc-supply = <&aldo1>;
+	sd-uhs-sdr25;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
+	status = "okay";
+};
+
+/* UFS 3.1 boot storage (ufshc@c0e00000).  The controller node and its
+ * clocks/resets already exist in k3.dtsi; the M-PHY is integrated in the
+ * controller IP, so no separate PHY node/handle is needed.  The host glue
+ * ufs-spacemit.ko is loaded from vendor_boot before first-stage mount.
+ */
+&ufshc {
+	status = "okay";
+};
+
+/* ---------- GPIO controller ---------- */
+/* The K1 GPIO block has to be enabled: the FUSB301 Type-C controller on i2c1
+ * signals cable events through its INT line on GPIO 2/21, and the USB3 port A
+ * combo PHY selects the SuperSpeed lane through GPIO 86 (SS_SW_3V3).
+ */
+&gpio {
+	status = "okay";
+};
+
+/* ---------- eDP0 output endpoint back-link ---------- */
+/* k3-display.dtsi leaves edp0_out empty; the panel already points at it, and
+ * the DP driver follows port@1/endpoint/remote-endpoint, so the link has to be
+ * described in both directions.
+ */
+&edp0 {
+	ports {
+		port@1 {
+			edp0_out: endpoint {
+				remote-endpoint = <&panel_in>;
+			};
+		};
+	};
+};
