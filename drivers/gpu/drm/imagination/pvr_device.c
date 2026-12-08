@@ -416,6 +416,13 @@ pvr_request_firmware(struct pvr_device *pvr_dev)
 	if (err) {
 		drm_err(drm_dev, "failed to load firmware %s (err=%d)\n",
 			filename, err);
+		/*
+		 * On Android the GPU firmware lives on /vendor, which is only
+		 * mounted by first-stage init well after built-in drivers have
+		 * probed.  Defer so the probe is retried once it is readable.
+		 */
+		if (err == -ENOENT)
+			err = -EPROBE_DEFER;
 		goto err_free_filename;
 	}
 
