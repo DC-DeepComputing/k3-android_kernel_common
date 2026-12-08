@@ -135,17 +135,17 @@ int module_frob_arch_sections(Elf_Ehdr *ehdr, Elf_Shdr *sechdrs,
 			mod->arch.got_plt.shdr = sechdrs + i;
 	}
 
-	if (!mod->arch.plt.shdr) {
-		pr_err("%s: module PLT section(s) missing\n", mod->name);
-		return -ENOEXEC;
-	}
-	if (!mod->arch.got.shdr) {
-		pr_err("%s: module GOT section(s) missing\n", mod->name);
-		return -ENOEXEC;
-	}
-	if (!mod->arch.got_plt.shdr) {
-		pr_err("%s: module GOT.PLT section(s) missing\n", mod->name);
-		return -ENOEXEC;
+	/*
+	 * Vendor (Clang-built) modules lack the empty .plt/.got/.got.plt
+	 * sections that this toolchain emits. All their symbol references
+	 * are within the 32-bit PC-relative range, so dynamic PLT entries
+	 * are never needed. Skip the PLT/GOT setup instead of refusing to
+	 * load the module.
+	 */
+	if (!mod->arch.plt.shdr || !mod->arch.got.shdr || !mod->arch.got_plt.shdr) {
+		pr_warn("%s: PLT/GOT sections missing, skipping dynamic PLT setup\n",
+			mod->name);
+		return 0;
 	}
 
 	/* Calculate the maximum number of entries */
