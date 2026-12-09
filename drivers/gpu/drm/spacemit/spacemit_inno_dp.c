@@ -1924,6 +1924,24 @@ static int spacemit_dp_edp_link_panel(struct drm_dp_aux *aux)
 	return 0;
 }
 
+/*
+ * The panel is the only component that knows its own modes, and the only one
+ * that can power the sink up for the EDID read that produces them.  It may not
+ * have joined the chain yet when this bridge is asked, so tolerate its absence.
+ */
+static int spacemit_dp_bridge_get_modes(struct drm_bridge *bridge,
+					struct drm_connector *connector)
+{
+	struct spacemit_dp_dev *dp = container_of(bridge,
+						  struct spacemit_dp_dev,
+						  bridge);
+
+	if (!dp->next_bridge)
+		return 0;
+
+	return drm_bridge_get_modes(dp->next_bridge, connector);
+}
+
 static const struct drm_bridge_funcs spacemit_dp_bridge_funcs = {
 	.attach				= spacemit_dp_bridge_attach,
 	.atomic_enable			= spacemit_dp_bridge_atomic_enable,
@@ -1934,6 +1952,7 @@ static const struct drm_bridge_funcs spacemit_dp_bridge_funcs = {
 	.atomic_reset			= spacemit_dp_bridge_atomic_reset,
 	.atomic_get_output_bus_fmts	= spacemit_dp_bridge_atomic_get_output_bus_fmts,
 	.mode_valid			= spacemit_dp_bridge_mode_valid,
+	.get_modes			= spacemit_dp_bridge_get_modes,
 	.detect				= spacemit_dp_bridge_detect,
 	.edid_read			= spacemit_dp_bridge_edid_read,
 };
@@ -2428,7 +2447,18 @@ static int inno_dp_probe(struct platform_device *pdev)
 		 * drm_bridge_connector_detect() hard-codes CONNECTED for any
 		 * eDP connector and fbdev wedges at bind.
 		 */
-		dp->bridge.ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_EDID |
+		/*
+		 * No OP_EDID here: panel-edp owns the EDID of an eDP panel.
+		 * It joins the chain from the AUX-bus done-probing callback,
+		 * which runs after this bridge has been probed, so
+		 * drm_bridge_connector_init() would otherwise latch this bridge
+		 * as the EDID source.  Reading EDID from here cannot work:
+		 * panel-edp powers the panel back down once it has identified
+		 * it, and a powered-down sink answers every I2C-over-AUX
+		 * request with DEFER.  Report the panel's modes instead and let
+		 * the panel power itself up for the reads it needs.
+		 */
+		dp->bridge.ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_MODES |
 				 DRM_BRIDGE_OP_HPD;
 	} else {
 		dp->bridge.type = DRM_MODE_CONNECTOR_DisplayPort;
