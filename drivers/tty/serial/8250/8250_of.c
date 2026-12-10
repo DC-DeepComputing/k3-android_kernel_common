@@ -25,6 +25,7 @@
 struct of_serial_info {
 	struct clk *clk;
 	struct clk *bus_clk;
+	struct clk *gate_clk;	/* gate clock for register access */
 	struct reset_control *rst;
 	int type;
 	int line;
@@ -125,6 +126,18 @@ static int of_platform_serial_setup(struct platform_device *ofdev,
 	/* Get clk rate through clk driver if present */
 	if (!port->uartclk) {
 		struct clk *bus_clk;
+
+		/*
+		 * Some platforms (e.g. SpacemiT K3 SEC UART) gate register
+		 * access with a separate clock; without it the controller
+		 * stalls once the TX FIFO fills up.
+		 */
+		info->gate_clk = devm_clk_get_optional_enabled(dev, "gate");
+		if (IS_ERR(info->gate_clk)) {
+			ret = dev_err_probe(dev, PTR_ERR(info->gate_clk),
+					    "failed to get gate clock\n");
+			goto err_pmruntime;
+		}
 
 		bus_clk = devm_clk_get_optional_enabled(dev, "bus");
 		if (IS_ERR(bus_clk)) {
@@ -229,6 +242,16 @@ static int of_platform_serial_probe(struct platform_device *ofdev)
 	if (port8250.port.fifosize)
 		port8250.capabilities = UART_CAP_FIFO;
 
+	/*
+	 * XScale (PXA) UARTs keep the whole unit disabled until the
+	 * UUE bit of IER is set; the 8250 core does that for us once
+	 * UART_CAP_UUE is advertised. Without it the FIFO accepts data
+	 * and then never shifts it out.
+	 */
+	if (port_type == PORT_XSCALE &&
+	    (port8250.capabilities & UART_CAP_FIFO))
+		port8250.capabilities |= UART_CAP_UUE | UART_CAP_RTOIE;
+
 	/* Check for TX FIFO threshold & set tx_loadsz */
 	if ((of_property_read_u32(ofdev->dev.of_node, "tx-threshold",
 				  &tx_threshold) == 0) &&
@@ -302,6 +325,7 @@ static int of_serial_suspend(struct device *dev)
 		pm_runtime_put_sync(dev);
 		clk_disable_unprepare(info->clk);
 		clk_disable_unprepare(info->bus_clk);
+		clk_disable_unprepare(info->gate_clk);
 	}
 	return 0;
 }
@@ -314,6 +338,7 @@ static int of_serial_resume(struct device *dev)
 
 	if (!uart_console(port) || console_suspend_enabled) {
 		pm_runtime_get_sync(dev);
+		clk_prepare_enable(info->gate_clk);
 		clk_prepare_enable(info->bus_clk);
 		clk_prepare_enable(info->clk);
 	}
