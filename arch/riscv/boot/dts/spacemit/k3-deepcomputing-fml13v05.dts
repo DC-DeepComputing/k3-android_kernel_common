@@ -300,6 +300,14 @@
 &uart1 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart1_1_rx_tx_cfg>;
+	/*
+	 * Use the 14.7456 MHz parent so the baud divisor is an exact
+	 * integer for the common rates (115200 -> 8, 38400 -> 24,
+	 * 9600 -> 96, 921600 -> 1).  With the 57.6 MHz parent, 115200
+	 * needs divisor 31.25 and the ~0.8% error breaks the link.
+	 */
+	assigned-clocks = <&syscon_apbc2 CLK_APBC2_SEC_UART1>;
+	assigned-clock-parents = <&syscon_mpmu CLK_MPMU_SLOW_UART1>;
 	status = "okay";
 };
 
