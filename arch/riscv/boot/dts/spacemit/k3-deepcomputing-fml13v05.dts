@@ -21,6 +21,7 @@
 
 	aliases {
 		serial0 = &uart0;
+		serial1 = &uart1;
 	};
 
 	chosen {
@@ -290,6 +291,15 @@
 &uart0 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart0_0_cfg>;
+	status = "okay";
+};
+
+/* UART1 (SEC UART) on GPIO120/121 of the expansion header.  It is a second
+ * console next to UART0 and is not part of Android's own console setup.
+ */
+&uart1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart1_1_rx_tx_cfg>;
 	status = "okay";
 };
 
