@@ -424,6 +424,15 @@ config RPMSG_TTY
 	  To compile this driver as a module, choose M here: the module will be
 	  called rpmsg_tty.
 
+config MKTTY
+	tristate "Multikernel console TTY (host /dev/mktty, spawn /dev/mktty0)"
+	depends on MULTIKERNEL
+	help
+	  Pseudo-TTY carrying a spawn kernel's console over the multikernel
+	  message rings.  On the host, opening /dev/mktty and writing an
+	  instance id attaches to that instance; on a spawn, /dev/mktty0 is
+	  the console named by console=mktty0.
+
 endif # TTY
 
 source "drivers/tty/serdev/Kconfig"
