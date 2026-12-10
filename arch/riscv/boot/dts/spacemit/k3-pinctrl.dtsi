@@ -98,8 +98,9 @@
 			pinmux = <K3_PADCONF(120, 1)>,	/* uart1 rx */
 				 <K3_PADCONF(121, 1)>;	/* uart1 tx */
 
-			bias-pull-up = <0>;
+			bias-pull-up;
 			drive-strength = <25>;
+			power-source = <3300>;
 		};
 	};
 
