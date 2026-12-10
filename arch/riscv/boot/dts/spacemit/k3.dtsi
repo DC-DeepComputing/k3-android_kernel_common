@@ -894,6 +894,22 @@
 			status = "disabled";
 		};
 
+		uart1: serial@f0612000 {
+			compatible = "spacemit,k3-uart", "intel,xscale-uart";
+			reg = <0x0 0xf0612000 0x0 0x100>;
+			clocks = <&syscon_apbc2 CLK_APBC2_SEC_UART1>,
+				 <&syscon_apbc2 CLK_APBC2_SEC_UART1_BUS>,
+				 <&syscon_mpmu CLK_MPMU_SLOW_UART>;
+			clock-names = "core", "bus", "gate";
+			resets = <&syscon_apbc2 RESET_APBC2_SEC_UART1>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			fifo-size = <256>;
+			tx-threshold = <32>;
+			interrupts = <43 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
 		uart2: serial@d4017100 {
 			compatible = "spacemit,k3-uart", "intel,xscale-uart";
 			reg = <0x0 0xd4017100 0x0 0x100>;

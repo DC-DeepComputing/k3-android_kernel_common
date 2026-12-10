@@ -93,6 +93,17 @@
 	};
 
 	/omit-if-no-ref/
+	uart1_1_rx_tx_cfg: uart1-1-rx-tx-cfg {
+		uart1-1-rx-tx-pins {
+			pinmux = <K3_PADCONF(120, 1)>,	/* uart1 rx */
+				 <K3_PADCONF(121, 1)>;	/* uart1 tx */
+
+			bias-pull-up = <0>;
+			drive-strength = <25>;
+		};
+	};
+
+	/omit-if-no-ref/
 	sspa1_1_cfg: sspa1-1-cfg {
 		sspa1-0-pins {
 			pinmux = <K3_PADCONF(122, 2)>,	/* sspa1 clk */

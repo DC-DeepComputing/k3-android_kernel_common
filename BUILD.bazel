@@ -40,7 +40,6 @@ load(
     "get_gki_modules_list",
     "get_gki_modules_superset",
     "get_gki_unprotected_modules_list",
-    "get_k3_modules_list",
     "get_kunit_modules_list",
     "get_kunit_modules_superset",
 )
@@ -329,40 +328,6 @@ common_kernel(
     makefile = ":Makefile",
     module_implicit_outs = get_gki_modules_list("riscv64") + get_kunit_modules_list("riscv64"),
     modules_superset = get_gki_modules_superset("riscv64") + get_kunit_modules_superset("riscv64"),
-    system_dlkm_extra_archive_files = [":generate_gki_module_info_riscv64"],
-    visibility = ["//visibility:public"],
-)
-
-# K3 config only enables GZIP/LZ4 image compression, so it does not produce
-# Image.lzma/Image.zst that DEFAULT_GKI_OUTS expects.
-_K3_GKI_OUTS = [
-    "Image",
-    "Image.gz",
-    "Image.lz4",
-    "System.map",
-    "modules.builtin",
-    "modules.builtin.modinfo",
-    "vmlinux",
-    "vmlinux.symvers",
-]
-
-common_kernel(
-    name = "kernel_riscv64_k3",
-    outs = _K3_GKI_OUTS,
-    arch = "riscv64",
-    build_gki_artifacts = True,
-    ddk_module_headers = [":all_headers_riscv64"],
-    defconfig = "arch/riscv/configs/gki_defconfig",
-    extra_dist = [":test_mappings_zip"],
-    generated_headers_for_module = _GENERATED_HEADERS_FOR_MODULE,
-    gki_boot_img_sizes = _GKI_RISCV64_BOOT_IMAGE_SIZES,
-    gki_system_dlkm_modules = ":gki_system_dlkm_modules_riscv64",
-    kcflags = COMMON_KCFLAGS,
-    make_goals = _GKI_RISCV64_MAKE_GOALS,
-    makefile = ":Makefile",
-    module_implicit_outs = get_gki_modules_list("riscv64") + get_kunit_modules_list("riscv64") + get_k3_modules_list("riscv64"),
-    modules_superset = get_gki_modules_superset("riscv64") + get_kunit_modules_superset("riscv64") + get_k3_modules_list("riscv64"),
-    post_defconfig_fragments = ["arch/riscv/configs/k3_defconfig"],
     system_dlkm_extra_archive_files = [":generate_gki_module_info_riscv64"],
     visibility = ["//visibility:public"],
 )
