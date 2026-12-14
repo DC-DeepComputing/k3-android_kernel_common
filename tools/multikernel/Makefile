@@ -22,15 +22,15 @@
 #     the spawn; the spawn side is not needed to produce it.
 #
 #   standalone, in this tree
-#     make -C tools/multikernel k3config
+#     make -C tools/multikernel spawnconfig
 #     make -C $(KDIR) ARCH=riscv -j$(nproc) Image dtbs modules
 #     make -C tools/multikernel CROSS_COMPILE=riscv64-linux-gnu- spawn
-#     Same config as the Kleaf build, because the image is the same one: the
-#     host boots it and hands it to the spawn.  Here the spawn side is what you
-#     came for, so `spawn` builds it, and it insists on CONFIG_MKTTY=y and
-#     CONFIG_DMABUF_HEAPS=y in the tree's .config: without the driver the
-#     instance boots with no console, and without the heap mkfb has no
-#     /dev/dma_heap/multikernel to allocate the shared frame from.
+#     The same fragment on the plain riscv defconfig instead of gki_defconfig,
+#     for a kernel built in place rather than through Kleaf.  Here the spawn
+#     side is what you came for, so `spawn` builds it, and it insists on
+#     CONFIG_MKTTY=y and CONFIG_DMABUF_HEAPS=y in the tree's .config: without
+#     the driver the instance boots with no console, and without the heap mkfb
+#     has no /dev/dma_heap/multikernel to allocate the shared frame from.
 #
 # The binaries are linked statically: the host side runs on Android, the spawn
 # side from an initramfs, and neither shares the other's libc.
@@ -59,7 +59,7 @@ CFLAGS		+= -O2 -Wall -static
 HOST_PROGS	:= mkfb mkbridge mkdump
 BINARIES	:= $(addprefix $(OUT)/,$(HOST_PROGS)) $(OUT)/mkfbfeed
 
-NO_HEADER_GOALS	:= clean help headers k3config spawn check-spawn
+NO_HEADER_GOALS	:= clean help headers k3config spawnconfig spawn check-spawn
 ifneq ($(filter-out $(NO_HEADER_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(wildcard $(HDRS)/drm/drm_mode.h),)
 $(warning $(HDRS)/drm/drm_mode.h not found, run: make -C tools/multikernel headers)
@@ -90,26 +90,44 @@ $(OUT)/mkfbfeed: mkfbfeed.c mkfb_shared.h font8x16.h | $(OUT)
 
 # ---------------------------------------------------------------- k3 config
 #
-# k3_defconfig is a fragment, not a defconfig.  It carries 96 settings and none
-# of ARCH_RV64I/64BIT/ARCH_SPACEMIT, so on its own it configures nothing:
-# `make k3_defconfig` would throw the base away and leave ~1700 lines with
-# MULTIKERNEL/MKTTY silently dropped, because their dependencies (KEXEC_CORE,
-# MEMORY_HOTPLUG/HOTREMOVE, CONTIG_ALLOC, OF_EARLY_FLATTREE) come from the base.
+# k3_defconfig is a fragment, not a defconfig.  It carries the board deltas and
+# expects a base under it; on its own it configures nothing, because
+# `make k3_defconfig` replaces .config rather than merging, and the settings
+# MULTIKERNEL/MKTTY depend on (KEXEC_CORE, MEMORY_HOTPLUG/HOTREMOVE,
+# CONTIG_ALLOC, OF_EARLY_FLATTREE) come from the base.
 #
-# Merge it into gki_defconfig with merge_config.sh, which is what Kleaf's
-# post_defconfig_fragments does for //common:kernel_riscv64_k3.  The base has
-# to be gki_defconfig, not the plain riscv defconfig: the fragment turns on
-# DMABUF_HEAPS_CMA/SYSTEM but never DMABUF_HEAPS itself, so merging it into the
-# plain defconfig leaves CONFIG_DMABUF_HEAPS unset, kernel/multikernel/Makefile
-# skips dma_heap.o, and the image has no /dev/dma_heap/multikernel for mkfb to
-# allocate the shared frame from.  Verified by building the directory: 19
-# objects with gki_defconfig as the base, 18 without dma_heap.o with defconfig.
+# Two bases work, and both are produced the same way: make the base, then merge
+# the fragment into it with merge_config.sh, the script Kleaf's
+# post_defconfig_fragments runs for //common:kernel_riscv64_k3.
+#
+#   k3config     gki_defconfig + k3_defconfig, the config Android builds
+#   spawnconfig  defconfig + k3_defconfig, for a kernel built in this tree
+#
+# The fragment carries the subsystem enablement both bases need at that point
+# (DMABUF_HEAPS, DRM/CRYPTO/BACKLIGHT as y, CMA under DMA_CMA, USB_DWC3,
+# SCSI_UFSHCD, REMOTEPROC, the netfilter legacy chain), so neither base needs a
+# follow-up pass to make the entries stick: merged into gki_defconfig the result
+# is byte for byte the config Android has today, and merged into the plain
+# defconfig every entry lands except REALTEK_PHY, which r8169 selects to y
+# there, and RISCV_ISA_V_UCOPY_THRESHOLD, which needs a toolchain with the V
+# extension.
+#
+# -m stops the script after the merge, and that is deliberate.  Without it the
+# script finishes with `make alldefconfig`, which recomputes the whole config
+# from defaults and throws most of the base away - measured 1635 symbols moved
+# and 53 fragment entries dropped when applied to defconfig + k3_defconfig.
+# The merge alone is complete; kbuild resolves it on the next make, which is
+# also why there is no olddefconfig here.
 
 k3config:
 	$(MAKE) -C $(KDIR) ARCH=$(ARCH) gki_defconfig
 	cd $(KDIR) && ./scripts/kconfig/merge_config.sh -m -O . .config arch/riscv/configs/k3_defconfig
-	$(MAKE) -C $(KDIR) ARCH=$(ARCH) olddefconfig
 	@echo "config: gki_defconfig + k3_defconfig, as //common:kernel_riscv64_k3"
+
+spawnconfig:
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) defconfig
+	cd $(KDIR) && ./scripts/kconfig/merge_config.sh -m -O . .config arch/riscv/configs/k3_defconfig
+	@echo "config: defconfig + k3_defconfig, for building in this tree"
 
 # ------------------------------------------------------------------- spawn
 
@@ -119,22 +137,19 @@ spawn: check-spawn $(OUT)/initramfs.cpio.gz
 check-spawn:
 	@test -f $(KDIR)/.config || { \
 		echo "error: $(KDIR)/.config is missing."; \
-		echo "       run: make -C tools/multikernel k3config"; exit 1; }
+		echo "       run: make -C tools/multikernel spawnconfig"; exit 1; }
 	@grep -q '^CONFIG_MKTTY=y' $(KDIR)/.config || { \
 		echo "error: CONFIG_MKTTY is not enabled in $(KDIR)/.config."; \
 		echo "       the spawn side only makes sense for a kernel built with"; \
-		echo "       k3_defconfig merged in, see k3config."; \
+		echo "       k3_defconfig merged in, see spawnconfig."; \
 		echo "       a Kleaf build keeps its config under out/, it does not"; \
 		echo "       produce a spawn initramfs."; exit 1; }
 	@grep -q '^CONFIG_DMABUF_HEAPS=y' $(KDIR)/.config || { \
 		echo "error: CONFIG_DMABUF_HEAPS is not enabled in $(KDIR)/.config."; \
-		echo "       without it kernel/multikernel/dma_heap.o is not built, so"; \
-		echo "       there is no /dev/dma_heap/multikernel for mkfb to allocate"; \
-		echo "       the shared frame from.  This is what merging k3_defconfig"; \
-		echo "       into the plain riscv defconfig leaves behind: the fragment"; \
-		echo "       sets DMABUF_HEAPS_CMA/SYSTEM but DMABUF_HEAPS itself comes"; \
-		echo "       from gki_defconfig.  Run: make -C tools/multikernel k3config"; \
-		exit 1; }
+		echo "       without it kernel/multikernel/dma_heap.o is not built,"; \
+		echo "       so there is no /dev/dma_heap/multikernel for mkfb to"; \
+		echo "       allocate the shared frame from."; \
+		echo "       run: make -C tools/multikernel spawnconfig"; exit 1; }
 	@test -n "$(BUSYBOX)" || { \
 		echo "error: set BUSYBOX=/path/to/static-riscv64-busybox"; exit 1; }
 	@test -x "$(BUSYBOX)" || { \
@@ -165,7 +180,8 @@ help:
 	@echo "all            host tools (mkfb, mkbridge, mkdump) + mkfbfeed"
 	@echo "headers        export this tree's uapi headers to usr/include"
 	@echo "k3config       gki_defconfig + k3_defconfig (what Android uses)"
+	@echo "spawnconfig    defconfig + k3_defconfig (build in this tree)"
 	@echo "spawn          /init + initramfs for the spawn instance"
 	@echo "clean          remove out/"
 
-.PHONY: all headers k3config spawn check-spawn clean help
+.PHONY: all headers k3config spawnconfig spawn check-spawn clean help
