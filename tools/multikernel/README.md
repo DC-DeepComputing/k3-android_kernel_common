@@ -47,7 +47,7 @@ into `usr/include`; `mkfb` must be built against those, not the build host's.
 
 Spawn side, the initramfs that boots as PID 1 inside the instance:
 
-	make -C tools/multikernel k3config-plain
+	make -C tools/multikernel k3config
 	make -C tools/multikernel CROSS_COMPILE=riscv64-linux-gnu- \
 		BUSYBOX=/path/to/static-riscv64-busybox spawn
 
@@ -72,15 +72,39 @@ what you want, which is where `make spawn` comes in.
 
 ## k3_defconfig is a fragment, not a defconfig
 
-`k3_defconfig` only carries the K3 deltas.  `MULTIKERNEL` depends on
+`k3_defconfig` only carries the K3 deltas: 96 settings, and none of
+`ARCH_RV64I`, `64BIT` or `ARCH_SPACEMIT`.  `MULTIKERNEL` depends on
 `KEXEC_CORE`, `MEMORY_HOTPLUG`, `MEMORY_HOTREMOVE`, `CONTIG_ALLOC` and
 `OF_EARLY_FLATTREE`, and `MKTTY` on `MULTIKERNEL`, all of which come from the
 base config.  So this does not work:
 
 	make defconfig && make k3_defconfig	# the second target replaces .config
 
-It leaves ~1700 lines and silently drops both symbols.  Merge instead, which
-is also what Kleaf's `post_defconfig_fragments` does:
+It leaves ~1700 lines and silently drops both symbols.  Merge it into
+`gki_defconfig` instead, which is also what Kleaf's `post_defconfig_fragments`
+does:
 
 	make k3config		# gki_defconfig + k3_defconfig, what Android builds
-	make k3config-plain	# riscv defconfig + k3_defconfig, stand-alone
+
+The base has to be `gki_defconfig`, not the plain riscv `defconfig`.  The
+fragment turns on `DMABUF_HEAPS_CMA` and `DMABUF_HEAPS_SYSTEM` but never
+`DMABUF_HEAPS` itself, and that one comes from `gki_defconfig`.  Merged into
+the plain `defconfig`, `CONFIG_DMABUF_HEAPS` stays unset, so
+`kernel/multikernel/Makefile` skips `dma_heap.o`, the image comes up without
+`/dev/dma_heap/multikernel`, and `mkfb` has nothing to allocate the shared
+frame from.  Building that directory shows it directly: 19 objects with
+`gki_defconfig` as the base, 18 without `dma_heap.o` with `defconfig`.
+`make check-spawn` refuses a `.config` in that state.
+
+Two smaller differences between the merged result and the image the board
+runs, both from the toolchain rather than the fragment:
+
+- `CONFIG_RISCV_ISA_V` and its `UCOPY_THRESHOLD` are absent under the
+  riscv64 gcc here.  The symbol needs `TOOLCHAIN_HAS_V`, which asks for
+  `-march=rv64imv` support and `LD_IS_LLD || LD_VERSION >= 23800`; the Android
+  clang build satisfies it, so the board has vector support and this gcc build
+  does not.
+- `CONFIG_LOCALVERSION` is empty after the merge, where the board image reads
+  `-mainline-maybe-dirty`.  That string was set by hand when the image was
+  built, not by either defconfig.
+
