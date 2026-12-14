@@ -23,7 +23,7 @@
 #
 #   standalone, in this tree
 #     make -C tools/multikernel spawnconfig
-#     make -C $(KDIR) ARCH=riscv -j$(nproc) Image dtbs modules
+#     make -C tools/multikernel spawnkernel
 #     make -C tools/multikernel CROSS_COMPILE=riscv64-linux-gnu- spawn
 #     The same fragment on the plain riscv defconfig instead of gki_defconfig,
 #     for a kernel built in place rather than through Kleaf.  Here the spawn
@@ -31,6 +31,14 @@
 #     CONFIG_MKTTY=y and CONFIG_DMABUF_HEAPS=y in the tree's .config: without
 #     the driver the instance boots with no console, and without the heap mkfb
 #     has no /dev/dma_heap/multikernel to allocate the shared frame from.
+#
+# Both flows build the kernel with clang, LLVM=1, the same compiler the Kleaf
+# build uses.  The K3 has the V extension and riscv64-linux-gnu-gcc does not
+# accept -march=rv64imv, so a gcc build leaves TOOLCHAIN_HAS_V off, drops
+# RISCV_ISA_V without a word, and produces a spawn kernel that differs from
+# the one Android builds for no stated reason.  Put the AOSP clang on PATH:
+#
+#   export PATH=$(AOSP)/prebuilts/clang/host/linux-x86/clang-r596125/bin:$PATH
 #
 # The binaries are linked statically: the host side runs on Android, the spawn
 # side from an initramfs, and neither shares the other's libc.
@@ -50,6 +58,16 @@ ROOT		:= $(OUT)/spawn/root
 # a build product, 1.9 MB of it.
 BUSYBOX		?=
 
+# The kernel side is built with clang.  TOOLCHAIN=gcc still works for a quick
+# check, but it cannot enable the V extension, so the config it resolves is not
+# the one the board runs.
+TOOLCHAIN	?= llvm
+ifeq ($(TOOLCHAIN),gcc)
+KBUILD_TC	:= CROSS_COMPILE=$(CROSS_COMPILE)
+else
+KBUILD_TC	:= LLVM=1
+endif
+
 # CC defaults to "cc" in make itself, so ?= never picks up CROSS_COMPILE.
 ifeq ($(origin CC),default)
 CC		:= $(CROSS_COMPILE)gcc
@@ -59,7 +77,8 @@ CFLAGS		+= -O2 -Wall -static
 HOST_PROGS	:= mkfb mkbridge mkdump
 BINARIES	:= $(addprefix $(OUT)/,$(HOST_PROGS)) $(OUT)/mkfbfeed
 
-NO_HEADER_GOALS	:= clean help headers k3config spawnconfig spawn check-spawn
+NO_HEADER_GOALS	:= clean help headers k3config spawnconfig spawnkernel spawn \
+		   check-spawn check-clang
 ifneq ($(filter-out $(NO_HEADER_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(wildcard $(HDRS)/drm/drm_mode.h),)
 $(warning $(HDRS)/drm/drm_mode.h not found, run: make -C tools/multikernel headers)
@@ -103,14 +122,19 @@ $(OUT)/mkfbfeed: mkfbfeed.c mkfb_shared.h font8x16.h | $(OUT)
 #   k3config     gki_defconfig + k3_defconfig, the config Android builds
 #   spawnconfig  defconfig + k3_defconfig, for a kernel built in this tree
 #
+# Both run with the same toolchain as the build, because the base config alone
+# decides TOOLCHAIN_HAS_V: kbuild asks the compiler whether it takes
+# -march=rv64imv, and only then does RISCV_ISA_V default to y.  Configure with
+# gcc here and the tree ends up with no vector support even if it is compiled
+# with clang afterwards.
+#
 # The fragment carries the subsystem enablement both bases need at that point
 # (DMABUF_HEAPS, DRM/CRYPTO/BACKLIGHT as y, CMA under DMA_CMA, USB_DWC3,
 # SCSI_UFSHCD, REMOTEPROC, the netfilter legacy chain), so neither base needs a
 # follow-up pass to make the entries stick: merged into gki_defconfig the result
 # is byte for byte the config Android has today, and merged into the plain
 # defconfig every entry lands except REALTEK_PHY, which r8169 selects to y
-# there, and RISCV_ISA_V_UCOPY_THRESHOLD, which needs a toolchain with the V
-# extension.
+# there.
 #
 # -m stops the script after the merge, and that is deliberate.  Without it the
 # script finishes with `make alldefconfig`, which recomputes the whole config
@@ -120,14 +144,37 @@ $(OUT)/mkfbfeed: mkfbfeed.c mkfb_shared.h font8x16.h | $(OUT)
 # also why there is no olddefconfig here.
 
 k3config:
-	$(MAKE) -C $(KDIR) ARCH=$(ARCH) gki_defconfig
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) $(KBUILD_TC) gki_defconfig
 	cd $(KDIR) && ./scripts/kconfig/merge_config.sh -m -O . .config arch/riscv/configs/k3_defconfig
 	@echo "config: gki_defconfig + k3_defconfig, as //common:kernel_riscv64_k3"
 
 spawnconfig:
-	$(MAKE) -C $(KDIR) ARCH=$(ARCH) defconfig
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) $(KBUILD_TC) defconfig
 	cd $(KDIR) && ./scripts/kconfig/merge_config.sh -m -O . .config arch/riscv/configs/k3_defconfig
 	@echo "config: defconfig + k3_defconfig, for building in this tree"
+
+# ------------------------------------------------------------------ kernel
+#
+# The in-tree build, for the spawn.  Same compiler and same flags as the Kleaf
+# build so the two kernels are comparable; the config is the one spawnconfig
+# left in $(KDIR)/.config.
+
+spawnkernel: check-clang
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) $(KBUILD_TC) -j$(shell nproc) Image dtbs
+	@echo "kernel: $(KDIR)/arch/riscv/boot/Image"
+
+check-clang:
+ifeq ($(TOOLCHAIN),gcc)
+	@echo "toolchain: gcc ($(CROSS_COMPILE)gcc) - no V extension, the config will not match Android"
+else
+	@command -v clang >/dev/null 2>&1 || { \
+		echo "error: clang is not on PATH." >&2; \
+		echo "       export PATH=<aosp>/prebuilts/clang/host/linux-x86/clang-r596125/bin:\$$PATH" >&2; \
+		echo "       or run with TOOLCHAIN=gcc to accept a kernel without the V extension." >&2; \
+		exit 1; }
+	@command -v ld.lld >/dev/null 2>&1 || { \
+		echo "error: ld.lld is not on PATH, LLVM=1 needs the whole clang bin directory." >&2; exit 1; }
+endif
 
 # ------------------------------------------------------------------- spawn
 
@@ -181,7 +228,8 @@ help:
 	@echo "headers        export this tree's uapi headers to usr/include"
 	@echo "k3config       gki_defconfig + k3_defconfig (what Android uses)"
 	@echo "spawnconfig    defconfig + k3_defconfig (build in this tree)"
+	@echo "spawnkernel    Image + dtbs with clang, for the spawn"
 	@echo "spawn          /init + initramfs for the spawn instance"
 	@echo "clean          remove out/"
 
-.PHONY: all headers k3config spawnconfig spawn check-spawn clean help
+.PHONY: all headers k3config spawnconfig spawnkernel spawn check-spawn check-clang clean help

@@ -55,6 +55,25 @@ That writes `out/initramfs.cpio.gz`: busybox plus `/init`, `/bin/mkfbfeed`,
 `/etc/profile` and `/etc/motd`.  Busybox is a 1.6 MB build product and is not
 carried in the tree, so it is passed in.
 
+The two compilers are not the same compiler, and that is intentional:
+`riscv64-linux-gnu-gcc` builds these static user binaries, while everything on
+the kernel side is built with clang.  See the next section for why.
+
+## The kernel side is built with clang
+
+The K3 has the V extension, and only clang enables it.  `TOOLCHAIN_HAS_V` is
+`$(cc-option,-mabi=lp64 -march=rv64imv)`: clang answers yes, `riscv64-linux-gnu-gcc`
+answers no.  With gcc, `RISCV_ISA_V` and the `RISCV_ISA_V_UCOPY_THRESHOLD`
+below it drop out of the config without a warning, and the spawn kernel is no
+longer the kernel the board runs.
+
+Both flows therefore use the AOSP clang, the same one Kleaf picks:
+
+	export PATH=<aosp>/prebuilts/clang/host/linux-x86/clang-r596125/bin:$PATH
+
+`TOOLCHAIN=gcc` is still accepted for a quick build, and `check-clang` only
+warns in that case, but the resulting config does not match Android's.
+
 ## The two build flows stay apart
 
 Kleaf builds the kernel that the host boots and loads into the spawn:
@@ -68,7 +87,16 @@ an initramfs.  `spawn` also refuses to run unless the tree's `.config` has
 directory.
 
 Stand-alone, the same kernel can be built in place, and then the spawn side is
-what you want, which is where `make spawn` comes in.
+what you want:
+
+	make -C tools/multikernel spawnconfig
+	make -C tools/multikernel spawnkernel	# Image + dtbs
+	make -C tools/multikernel CROSS_COMPILE=riscv64-linux-gnu- \
+		BUSYBOX=/path/to/static-riscv64-busybox spawn
+
+`spawnkernel` carries `ARCH=riscv LLVM=1` itself, so the compiler cannot drift
+away from the one the config was resolved with.  `make spawn` is the initramfs
+only; it does not build the kernel.
 
 ## k3_defconfig is a fragment, not a defconfig
 
@@ -103,15 +131,14 @@ where the plain defconfig has them as `m`, `USB_DWC3`, `SCSI_UFSHCD`,
 chain under `IP_NF_MATCH_RPFILTER`.  `gki_defconfig` already has every one of
 them at the same value, which is why one fragment serves both bases.
 
-Merged into the plain defconfig every entry lands but two, and neither is
-something the fragment can fix:
+Merged into the plain defconfig every entry lands but one, and it is not
+something the fragment can fix: `REALTEK_PHY` comes out `y` rather than `m`,
+because `r8169` is built in on the plain defconfig and selects it.
 
-- `REALTEK_PHY` comes out `y` rather than `m`: `r8169` is built in on the plain
-  defconfig and selects it.
-- `RISCV_ISA_V_UCOPY_THRESHOLD` needs `RISCV_ISA_V`, i.e. `TOOLCHAIN_HAS_V`,
-  which asks for `-march=rv64imv` support and `LD_IS_LLD || LD_VERSION >=
-  23800`.  The Android clang build satisfies it, riscv64 gcc does not, so the
-  board has vector support and an in-tree gcc build does not.
+`RISCV_ISA_V` is not in the fragment either, but for a different reason: it
+defaults to `y` once the compiler accepts `-march=rv64imv`.  That is a
+property of the toolchain, not of the config, which is why `spawnconfig` runs
+with the same clang the build uses.
 
 `make check-spawn` refuses a `.config` without `CONFIG_MKTTY` or
 `CONFIG_DMABUF_HEAPS`, which is what a half-applied fragment looks like.
