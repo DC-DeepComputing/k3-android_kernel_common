@@ -1,0 +1,5 @@
+multikernel spawn instance - busybox ash
+  tty   : /dev/mktty0  (host bridge -> COM21)
+  shell : /bin/sh, applets via /bin/busybox
+  grid  : 140x44 on the host's shared framebuffer
+  exit  : quits this session, init respawns it

@@ -1,0 +1,9 @@
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root
+export TERM=vt100
+export COLUMNS=140
+export LINES=44
+export PS1='spawn:\w # '
+alias ll='ls -l'
+alias ps='ps -o pid,user,args'
+[ -f /etc/motd ] && cat /etc/motd

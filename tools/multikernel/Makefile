@@ -2,23 +2,50 @@
 #
 # Userspace helpers for the multikernel console.
 #
-#   mkfb       host side: take the DRM master and keep the shared framebuffer
-#              on the panel, copying only the rows the spawn marked dirty
-#   mkbridge   host side: bridge a UART to a spawn instance console and
-#              append what the instance writes to the shared byte ring
-#   mkdump     host side: inspect the shared header, ring counters and frames
-#   mkfbfeed   spawn side: parse the ring as a VT stream and paint it
+# Host side, runs on Android against the DRM device and the shared region:
+#   mkfb       take the DRM master and keep the shared framebuffer on the panel
+#   mkbridge   bridge a UART to an instance console and append to the ring
+#   mkdump     inspect the shared header, ring counters and frames
+#
+# Spawn side, runs from the initramfs inside the instance:
+#   mkfbfeed   parse the ring as a VT stream and paint the text grid
+#   init       mount the pseudo filesystems, start mkfbfeed, respawn the shell
+#
+# The two sides belong to different builds on purpose.
+#
+#   Android / Kleaf
+#     cd $(KDIR)/../../k3_kernel_ws
+#     tools/bazel build //common:kernel_riscv64_k3
+#     BUILD.bazel asks kbuild for Image/Image.gz/modules only, and no part of
+#     the kernel build refers to this Makefile, so that flow produces neither
+#     /init nor an initramfs.  It builds the kernel the host boots and hands to
+#     the spawn; the spawn side is not needed to produce it.
+#
+#   standalone, in this tree
+#     make -C tools/multikernel k3config-plain
+#     make -C $(KDIR) ARCH=riscv -j$(nproc) Image dtbs modules
+#     make -C tools/multikernel CROSS_COMPILE=riscv64-linux-gnu- spawn
+#     Here the spawn side is what you came for, so `spawn` builds it, and it
+#     insists on CONFIG_MKTTY=y in the tree's .config: without the driver the
+#     initramfs would boot into an instance with no console at all.
 #
 # The binaries are linked statically: the host side runs on Android, the spawn
-# side runs from an initramfs, and neither is built against the other's libc.
+# side from an initramfs, and neither shares the other's libc.
 #
 #   make -C tools/multikernel headers
 #   make -C tools/multikernel CROSS_COMPILE=riscv64-linux-gnu- all
+#   make -C tools/multikernel CROSS_COMPILE=riscv64-linux-gnu- spawn
 
 KDIR		:= $(abspath $(CURDIR)/../..)
 ARCH		?= riscv
 HDRS		?= $(KDIR)/usr/include
 OUT		?= $(CURDIR)/out
+SPAWN		:= $(CURDIR)/spawn
+ROOT		:= $(OUT)/spawn/root
+
+# A static riscv64 busybox for the spawn rootfs.  Not carried in the tree: it is
+# a build product, 1.9 MB of it.
+BUSYBOX		?=
 
 # CC defaults to "cc" in make itself, so ?= never picks up CROSS_COMPILE.
 ifeq ($(origin CC),default)
@@ -26,10 +53,11 @@ CC		:= $(CROSS_COMPILE)gcc
 endif
 CFLAGS		+= -O2 -Wall -static
 
-PROGS		:= mkfb mkbridge mkdump mkfbfeed
-BINARIES	:= $(addprefix $(OUT)/,$(PROGS))
+HOST_PROGS	:= mkfb mkbridge mkdump
+BINARIES	:= $(addprefix $(OUT)/,$(HOST_PROGS)) $(OUT)/mkfbfeed
 
-ifneq ($(filter-out clean,$(MAKECMDGOALS)),)
+NO_HEADER_GOALS	:= clean help headers k3config k3config-plain spawn check-spawn
+ifneq ($(filter-out $(NO_HEADER_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(wildcard $(HDRS)/drm/drm_mode.h),)
 $(warning $(HDRS)/drm/drm_mode.h not found, run: make -C tools/multikernel headers)
 endif
@@ -57,7 +85,73 @@ $(OUT)/mkdump: mkdump.c mkfb_shared.h | $(OUT)
 $(OUT)/mkfbfeed: mkfbfeed.c mkfb_shared.h font8x16.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ $<
 
+# ---------------------------------------------------------------- k3 config
+#
+# k3_defconfig is a fragment, not a defconfig: `make k3_defconfig` would throw
+# the base away and leave ~1700 lines with MULTIKERNEL/MKTTY silently dropped,
+# because their dependencies (KEXEC_CORE, MEMORY_HOTPLUG/HOTREMOVE,
+# CONTIG_ALLOC, OF_EARLY_FLATTREE) come from the base config.  Merge it with
+# merge_config.sh, which is what Kleaf's post_defconfig_fragments does.
+
+k3config:
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) gki_defconfig
+	cd $(KDIR) && ./scripts/kconfig/merge_config.sh -m -O . .config arch/riscv/configs/k3_defconfig
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) olddefconfig
+	@echo "config: gki_defconfig + k3_defconfig, as //common:kernel_riscv64_k3"
+
+k3config-plain:
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) defconfig
+	cd $(KDIR) && ./scripts/kconfig/merge_config.sh -m -O . .config arch/riscv/configs/k3_defconfig
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) olddefconfig
+	@echo "config: riscv defconfig + k3_defconfig, stand-alone"
+
+# ------------------------------------------------------------------- spawn
+
+spawn: check-spawn $(OUT)/initramfs.cpio.gz
+	@echo "initramfs: $(OUT)/initramfs.cpio.gz"
+
+check-spawn:
+	@test -f $(KDIR)/.config || { \
+		echo "error: $(KDIR)/.config is missing."; \
+		echo "       run: make -C tools/multikernel k3config-plain"; exit 1; }
+	@grep -q '^CONFIG_MKTTY=y' $(KDIR)/.config || { \
+		echo "error: CONFIG_MKTTY is not enabled in $(KDIR)/.config."; \
+		echo "       the spawn side only makes sense for a kernel built with"; \
+		echo "       k3_defconfig merged in, see k3config / k3config-plain."; \
+		echo "       a Kleaf build keeps its config under out/, it does not"; \
+		echo "       produce a spawn initramfs."; exit 1; }
+	@test -n "$(BUSYBOX)" || { \
+		echo "error: set BUSYBOX=/path/to/static-riscv64-busybox"; exit 1; }
+	@test -x "$(BUSYBOX)" || { \
+		echo "error: $(BUSYBOX) is not executable"; exit 1; }
+
+$(OUT)/init: $(SPAWN)/spawn_shell_init.c | $(OUT)
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(OUT)/initramfs.cpio.gz: $(OUT)/init $(OUT)/mkfbfeed \
+			  $(SPAWN)/pack_initramfs.py \
+			  $(SPAWN)/rootfs/etc/profile $(SPAWN)/rootfs/etc/motd
+	rm -rf $(ROOT)
+	mkdir -p $(ROOT)/bin $(ROOT)/sbin $(ROOT)/etc \
+		 $(ROOT)/proc $(ROOT)/sys $(ROOT)/dev $(ROOT)/tmp $(ROOT)/root
+	install -m 0755 $(BUSYBOX) $(ROOT)/bin/busybox
+	ln -sf busybox $(ROOT)/bin/sh
+	install -m 0755 $(OUT)/init $(ROOT)/init
+	install -m 0755 $(OUT)/mkfbfeed $(ROOT)/bin/mkfbfeed
+	install -m 0644 $(SPAWN)/rootfs/etc/profile $(ROOT)/etc/profile
+	install -m 0644 $(SPAWN)/rootfs/etc/motd $(ROOT)/etc/motd
+	python3 $(SPAWN)/pack_initramfs.py $(ROOT) $@
+	gzip -t $@
+
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all headers clean
+help:
+	@echo "all            host tools (mkfb, mkbridge, mkdump) + mkfbfeed"
+	@echo "headers        export this tree's uapi headers to usr/include"
+	@echo "k3config       gki_defconfig + k3_defconfig (what Android uses)"
+	@echo "k3config-plain riscv defconfig + k3_defconfig (stand-alone)"
+	@echo "spawn          /init + initramfs for the spawn instance"
+	@echo "clean          remove out/"
+
+.PHONY: all headers k3config k3config-plain spawn check-spawn clean help
