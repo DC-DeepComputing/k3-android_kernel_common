@@ -74,7 +74,7 @@ CC		:= $(CROSS_COMPILE)gcc
 endif
 CFLAGS		+= -O2 -Wall -static
 
-HOST_PROGS	:= mkfb mkbridge mkdump
+HOST_PROGS	:= mkfb mkbridge mkdump mkkey
 
 # Where the Android tree keeps its copy of the three host tools, the one an
 # Android.bp builds into /vendor/bin.
@@ -106,6 +106,10 @@ $(OUT)/mkbridge: mkbridge.c mkfb_shared.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ $<
 
 $(OUT)/mkdump: mkdump.c mkfb_shared.h | $(OUT)
+	$(CC) $(CFLAGS) -o $@ $<
+
+# No DRM headers: this one only reads evdev and writes the tty.
+$(OUT)/mkkey: mkkey.c | $(OUT)
 	$(CC) $(CFLAGS) -o $@ $<
 
 $(OUT)/mkfbfeed: mkfbfeed.c mkfb_shared.h font8x16.h | $(OUT)

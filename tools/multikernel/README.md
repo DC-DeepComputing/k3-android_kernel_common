@@ -6,7 +6,8 @@ instance, and the helpers that put it on a panel.
 | file | runs on | role |
 |---|---|---|
 | `mkfb.c` | host | takes the DRM master, keeps the shared framebuffer on the panel |
-| `mkbridge.c` | host | bridges a UART to an instance console, appends its output to the shared ring |
+| `mkbridge.c` | host | bridges a UART to an instance console, appends its output to the shared ring, answers the terminal |
+| `mkkey.c` | host | hands the board's own keyboard to the console, and gives it back |
 | `mkdump.c` | host | dumps the shared header, the ring counters and the frames |
 | `mkfbfeed.c` | spawn | parses the ring as a VT stream and paints the text grid |
 | `spawn/spawn_shell_init.c` | spawn | PID 1: mounts the pseudo filesystems, starts the feed, respawns the shell |
@@ -14,7 +15,7 @@ instance, and the helpers that put it on a panel.
 | `spawn/rootfs/` | spawn | `/etc/profile`, `/etc/motd` of the initramfs |
 | `mkfb_shared.h` | both | layout of the shared allocation |
 | `font8x16.h` | spawn | 8x16 glyphs, extracted from a PSF console font by `mkfont.py` |
-| `android/sync-aosp.sh` | host | copies the three host tools into the Android tree |
+| `android/sync-aosp.sh` | host | copies the host tools into the Android tree |
 
 The host allocates one region from its multikernel DMA heap and passes the
 physical address on the spawn kernel command line:
@@ -60,12 +61,13 @@ The two compilers are not the same compiler, and that is intentional:
 `riscv64-linux-gnu-gcc` builds these static user binaries, while everything on
 the kernel side is built with clang.  See the next section for why.
 
-## The three host tools are also in the Android image
+## The four host tools are also in the Android image
 
-`mkfb`, `mkbridge` and `mkdump` are built by the Android tree as well, so they
-are in `/vendor/bin` from boot instead of having to be pushed first:
+`mkfb`, `mkbridge`, `mkdump` and `mkkey` are built by the Android tree as
+well, so they are in `/vendor/bin` from boot instead of having to be pushed
+first:
 
-	cd <aosp> && m mkfb mkbridge mkdump
+	cd <aosp> && m mkfb mkbridge mkdump mkkey
 
 Those are bionic dynamic binaries, about 14 KB each, against ~1 MB for the
 static glibc ones this Makefile produces.  Both work on the board; the static
@@ -73,13 +75,52 @@ ones stay because they also run from an initramfs and from a plain shell with
 no vendor partition mounted.
 
 Soong cannot compile sources outside its own tree, so
-`device/rise/common/multikernel` carries a copy of the four files and a small
+`device/rise/common/multikernel` carries a copy of the five files and a small
 `Android.bp`.  After changing them here, refresh that copy:
 
 	make -C tools/multikernel android
 
 `mkfbfeed` is not part of that copy.  It only ever runs inside the spawn
 instance, out of the initramfs.
+
+## The board's own keyboard can drive the console
+
+A UART is not the only way in.  `mkkey` listens on the keyboard that is
+plugged into the board and only takes it when the console should get the keys:
+
+	Ctrl+Alt+M	grab or release, from either side
+	Esc Esc		release, while the console has the keys
+	Ctrl+]		release, same thing
+
+	mkkey ctl toggle	what a launcher icon would call
+	mkkey list		which device it would use
+
+EVIOCGRAB is what makes it exclusive: while it is held Android sees no key
+events from that device at all, and when it is dropped Android carries on from
+where the stream is.  Esc alone cannot be the release key, every arrow key
+starts with one, so it is two of them within half a second.
+
+The keys do not go to `/dev/mktty`.  Only one connection on that device
+receives the console output and it is the most recently bound one, so a second
+connection would silently take the panel's text away the moment it opened.
+`mkbridge` keeps the single connection and listens on
+`/data/local/tmp/mk/mkbridge.sock` for input; `mkkey` is one client of it, and
+`mkkey ctl` is another way in for anything that cannot hold a keyboard.
+
+## busybox asks the terminal where the cursor is, and waits
+
+`ESC[6n` is the one thing that has to be answered.  busybox's line editor
+sends it on every redraw and reads the reply before it does anything else.  A
+serial terminal answers it; the panel cannot, it only paints.  Unanswered, the
+very first key press disappears into that read and the console sits there: it
+is not hung, it is waiting.
+
+So `mkbridge` answers it.  It already forwards every byte the instance writes,
+so it follows them the way a terminal would - CR, LF, BS, TAB, wrapping at the
+grid size from the shared header, and the CSI moves it makes itself - and
+replies with the cursor it has.  The query is not forwarded to the UART, so a
+terminal on the other end of the cable cannot answer it a second time.
+
 
 ## The kernel side is built with clang
 

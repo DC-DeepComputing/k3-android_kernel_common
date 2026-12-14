@@ -23,8 +23,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -156,23 +158,268 @@ static void con_push(void *base, const uint8_t *p, uint32_t n)
 	h->con_head = head;
 }
 
+/*
+ * The panel is not a terminal: it paints the byte stream, it cannot answer
+ * one.  busybox's line editor sends ESC[6n on every redraw and reads the
+ * reply before it does anything else, so without an answer the console hangs
+ * on the first key press, and the fix has to sit where the other end of the
+ * serial line is - here.
+ *
+ * So this follows the stream the way a terminal would and reports the cursor
+ * when asked.  It sees the echo of what the keyboard writes, so it stays in
+ * step with the instance without ever reading its input.
+ */
+static int term_cols = 80, term_rows = 24;
+static int term_x, term_y;
+static int esc_state;			/* 0 text, 1 after ESC, 2 in CSI */
+static int esc_arg[2], esc_nargs;
+
+static int clamp(int v, int lo, int hi)
+{
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+static void term_putc(int c)
+{
+	int n;
+
+	if (esc_state == 1) {
+		if (c == '[') {
+			esc_state = 2;
+			esc_nargs = 0;
+			esc_arg[0] = esc_arg[1] = 0;
+		} else {
+			esc_state = 0;	/* two byte sequence, no move */
+		}
+		return;
+	}
+	if (esc_state == 2) {
+		if (c >= '0' && c <= '9') {
+			if (esc_nargs < 2)
+				esc_arg[esc_nargs] = esc_arg[esc_nargs] * 10 +
+						     (c - '0');
+			return;
+		}
+		if (c == ';') {
+			if (esc_nargs < 1)
+				esc_nargs = 1;
+			return;
+		}
+		n = esc_arg[0] ? esc_arg[0] : 1;
+		switch (c) {
+		case 'A':
+			term_y = clamp(term_y - n, 0, term_rows - 1);
+			break;
+		case 'B':
+			term_y = clamp(term_y + n, 0, term_rows - 1);
+			break;
+		case 'C':
+			term_x = clamp(term_x + n, 0, term_cols - 1);
+			break;
+		case 'D':
+			term_x = clamp(term_x - n, 0, term_cols - 1);
+			break;
+		case 'H':
+		case 'f':
+			term_y = clamp(n - 1, 0, term_rows - 1);
+			term_x = clamp((esc_arg[1] ? esc_arg[1] : 1) - 1, 0,
+				       term_cols - 1);
+			break;
+		default:
+			break;		/* SGR, erase, modes: no move */
+		}
+		esc_state = 0;
+		return;
+	}
+
+	switch (c) {
+	case 0x1b:
+		esc_state = 1;
+		return;
+	case '\r':
+		term_x = 0;
+		return;
+	case '\n':
+		term_y = clamp(term_y + 1, 0, term_rows - 1);
+		return;
+	case '\b':
+		if (term_x)
+			term_x--;
+		return;
+	case '\t':
+		term_x = clamp((term_x + 8) & ~7, 0, term_cols - 1);
+		return;
+	default:
+		break;
+	}
+	if (c < 0x20 || c == 0x7f)
+		return;			/* other control chars */
+	if ((c & 0xc0) == 0x80)
+		return;			/* UTF-8 continuation byte */
+	if (++term_x >= term_cols) {
+		term_x = 0;
+		term_y = clamp(term_y + 1, 0, term_rows - 1);
+	}
+}
+
+/*
+ * Answer the terminal.  Rows and columns are 1 based there, and a plain
+ * "1;1" is better than silence if the stream has not been followed yet.
+ */
+static void term_answer(int fd)
+{
+	char rep[24];
+	int len = snprintf(rep, sizeof(rep), "\033[%d;%dR",
+			   term_y + 1, term_x + 1);
+
+	(void)write_all(fd, rep, (size_t)len);
+}
+
+/* The grid the panel paints, so wrapping here matches it. */
+static void term_geom(void *fb)
+{
+	struct mkfb_hdr *h = fb;
+
+	if (!h || h->magic != MKFB_MAGIC || !h->cols || !h->rows)
+		return;
+	term_cols = (int)h->cols;
+	term_rows = (int)h->rows;
+}
+
+static int forward(int uart, const char *p, size_t n, void *fb, int tee)
+{
+	if (n == 0)
+		return 0;
+	if (write_all(uart, p, n) < 0)
+		return -1;
+	if (fb)
+		con_push(fb, (const uint8_t *)p, (uint32_t)n);
+	if (tee >= 0)
+		(void)write_all(tee, p, n);
+	return 0;
+}
+
+/*
+ * Forward console output, except for ESC[6n, which is answered here.  A query
+ * can straddle two reads, so up to three trailing bytes are held back.
+ */
+#define DSR	"\033[6n"
+#define DSR_LEN	4
+
+static int pump_console(int uart, int mk, const char *buf, size_t n,
+			void *fb, int tee)
+{
+	static char carry[DSR_LEN];
+	static int ncarry;
+	char tmp[4096 + DSR_LEN];
+	size_t len, i, start = 0, keep = 0, k, end, fresh;
+
+	if (n > 4096)
+		n = 4096;
+	term_geom(fb);
+	fresh = (size_t)ncarry;
+	memcpy(tmp, carry, fresh);
+	memcpy(tmp + fresh, buf, n);
+	len = fresh + n;
+	ncarry = 0;
+
+	/* A tail that is still a prefix of the query waits for the next read. */
+	for (k = len < DSR_LEN - 1 ? len : DSR_LEN - 1; k > 0; k--) {
+		if (!memcmp(tmp + len - k, DSR, k)) {
+			keep = k;
+			break;
+		}
+	}
+	end = len - keep;
+
+	/* Follow what the terminal would see, once per byte. */
+	for (i = fresh; i < end; i++)
+		term_putc((unsigned char)tmp[i]);
+
+	for (i = 0; i + DSR_LEN <= end; i++) {
+		if (tmp[i] != '\033' || memcmp(tmp + i, DSR, DSR_LEN))
+			continue;
+		if (i > start && forward(uart, tmp + start, i - start, fb, tee) < 0)
+			return -1;
+		/* Without a panel there may be a real terminal on the other
+		 * end of the UART, and then it is the one that answers. */
+		if (fb)
+			term_answer(mk);
+		i += DSR_LEN - 1;
+		start = i + 1;
+	}
+	if (end > start && forward(uart, tmp + start, end - start, fb, tee) < 0)
+		return -1;
+	if (keep)
+		memcpy(carry, tmp + end, keep);
+	ncarry = (int)keep;
+	return 0;
+}
+
+/*
+ * Only one connection on /dev/mktty receives the console output, and it is
+ * the most recently bound one.  Anything else that wants to *write* to the
+ * instance would take the panel's output away just by connecting, so input
+ * from outside - mkkey, a test script - comes through here instead and this
+ * stays the only connection there is.
+ */
+static int sock_listen(const char *path)
+{
+	struct sockaddr_un sa;
+	const char *slash;
+	char dir[160];
+	mode_t old;
+	int fd;
+
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+	unlink(path);
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		slash = strrchr(path, '/');
+		if (!slash || (size_t)(slash - path) >= sizeof(dir)) {
+			close(fd);
+			return -1;
+		}
+		memcpy(dir, path, (size_t)(slash - path));
+		dir[slash - path] = '\0';
+		old = umask(0);
+		mkdir(dir, 0777);
+		umask(old);
+		if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+			close(fd);
+			return -1;
+		}
+	}
+	chmod(path, 0666);
+	if (listen(fd, 4) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
 		"usage: mkbridge [--tty /dev/ttyS1] [--inst 1] [--baud 115200]"
-		" [--fb PHYS] [--tee FILE] [-v]\n");
+		" [--fb PHYS] [--tee FILE] [--sock PATH] [-v]\n");
 }
-
 int main(int argc, char **argv)
 {
 	const char *tty = "/dev/ttyS1";
 	const char *inst = "1";
 	const char *tee_path = NULL;
+	const char *sock_path = "/data/local/tmp/mk/mkbridge.sock";
 	unsigned long long fb_phys = 0;
 	speed_t speed = B115200;
 	int verbose = 0;
 	int uart, mktty, tee = -1, i;
-	struct pollfd pfd[2];
+	int lsn = -1;
+	struct pollfd pfd[4];
 	char buf[BUF_SZ];
 	char id[32];
 	long rx_uart = 0, rx_mk = 0;
@@ -200,6 +447,8 @@ int main(int argc, char **argv)
 			}
 		} else if (!strcmp(argv[i], "--tee") && i + 1 < argc) {
 			tee_path = argv[++i];
+		} else if (!strcmp(argv[i], "--sock") && i + 1 < argc) {
+			sock_path = argv[++i];
 		} else if (!strcmp(argv[i], "-v")) {
 			verbose = 1;
 		} else {
@@ -248,50 +497,104 @@ int main(int argc, char **argv)
 	pfd[1].fd = mktty;
 	pfd[1].events = POLLIN;
 
+	lsn = sock_listen(sock_path);
+	if (lsn < 0)
+		fprintf(stderr, "mkbridge: %s: %s (keyboard input disabled)\n",
+			sock_path, strerror(errno));
+	pfd[2].fd = lsn;
+	pfd[2].events = POLLIN;
+	pfd[3].fd = -1;			/* accepted input client */
+	pfd[3].events = POLLIN;
+
 	for (;;) {
-		if (poll(pfd, 2, -1) < 0) {
+		if (poll(pfd, 4, -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			fprintf(stderr, "poll: %s\n", strerror(errno));
 			return 1;
 		}
-		for (i = 0; i < 2; i++) {
-			ssize_t n;
-			int dst;
 
-			if (!(pfd[i].revents & (POLLIN | POLLHUP | POLLERR)))
-				continue;
-			n = read(pfd[i].fd, buf, sizeof(buf));
-			if (n < 0) {
-				if (errno == EINTR || errno == EAGAIN)
-					continue;
-				fprintf(stderr, "read: %s\n", strerror(errno));
+		/* keys and the like, from a local program */
+		if (pfd[3].fd >= 0 &&
+		    (pfd[3].revents & (POLLIN | POLLHUP | POLLERR))) {
+			ssize_t n = read(pfd[3].fd, buf, sizeof(buf));
+
+			if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+				/* transient, try again next round */
+			} else if (n <= 0) {
+				close(pfd[3].fd);
+				pfd[3].fd = -1;
+			} else if (write_all(mktty, buf, (size_t)n) < 0) {
+				fprintf(stderr, "write: %s\n", strerror(errno));
+				return 1;
+			} else if (verbose) {
+				fprintf(stderr, "mkbridge: sock->mk %zd bytes\n", n);
+			}
+		}
+
+		if (lsn >= 0 && (pfd[2].revents & POLLIN)) {
+			int c = accept(lsn, NULL, NULL);
+
+			if (c >= 0) {
+				if (pfd[3].fd >= 0)
+					close(pfd[3].fd);
+				pfd[3].fd = c;
+			}
+		}
+
+		/* instance console out */
+		if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+			ssize_t n = read(mktty, buf, sizeof(buf));
+
+			if (n < 0 && errno != EINTR && errno != EAGAIN) {
+				fprintf(stderr, "read mktty: %s\n",
+					strerror(errno));
 				return 1;
 			}
 			if (n == 0) {
-				fprintf(stderr, "mkbridge: eof on %s\n",
-					i == 0 ? tty : "mktty");
+				fprintf(stderr, "mkbridge: eof on mktty\n");
 				return 0;
 			}
-			dst = i == 0 ? mktty : uart;
-			if (write_all(dst, buf, (size_t)n) < 0) {
-				fprintf(stderr, "write: %s\n", strerror(errno));
+			if (n > 0) {
+				rx_mk += n;
+				if (pump_console(uart, mktty, buf, (size_t)n,
+						 fb, tee) < 0) {
+					fprintf(stderr, "write: %s\n",
+						strerror(errno));
+					return 1;
+				}
+				if (verbose)
+					fprintf(stderr, "mkbridge: mk->uart %zd"
+						" bytes (uart=%ld mk=%ld)\n", n,
+						rx_uart, rx_mk);
+			}
+		}
+
+		/* keyboard terminal, if one is still on the UART */
+		if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+			ssize_t n = read(uart, buf, sizeof(buf));
+
+			if (n < 0 && errno != EINTR && errno != EAGAIN) {
+				fprintf(stderr, "read %s: %s\n", tty,
+					strerror(errno));
 				return 1;
 			}
-			if (i == 0) {
-				rx_uart += n;
-			} else {
-				rx_mk += n;
-				if (fb)
-					con_push(fb, (const uint8_t *)buf,
-						 (uint32_t)n);
+			if (n == 0) {
+				fprintf(stderr, "mkbridge: eof on %s\n", tty);
+				return 0;
 			}
-			if (i == 1 && tee >= 0)
-				(void)write_all(tee, buf, (size_t)n);
-			if (verbose)
-				fprintf(stderr, "mkbridge: %s %zd bytes (uart=%ld mk=%ld)\n",
-					i == 0 ? "uart->mk" : "mk->uart", n,
-					rx_uart, rx_mk);
+			if (n > 0) {
+				if (write_all(mktty, buf, (size_t)n) < 0) {
+					fprintf(stderr, "write: %s\n",
+						strerror(errno));
+					return 1;
+				}
+				rx_uart += n;
+				if (verbose)
+					fprintf(stderr, "mkbridge: uart->mk %zd"
+						" bytes (uart=%ld mk=%ld)\n", n,
+						rx_uart, rx_mk);
+			}
 		}
 	}
 }

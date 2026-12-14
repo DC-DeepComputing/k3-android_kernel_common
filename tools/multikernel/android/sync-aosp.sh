@@ -1,18 +1,18 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
 #
-# Refresh the Android tree's copy of the three host tools.
+# Refresh the Android tree's copy of the host tools.
 #
 # Soong cannot compile sources that live outside its own source tree, so
 # device/rise/common/multikernel carries a copy of mkfb.c, mkbridge.c,
-# mkdump.c and mkfb_shared.h plus an Android.bp that builds them into
-# /vendor/bin.  Run this after changing any of them here, then rebuild:
+# mkdump.c, mkkey.c and mkfb_shared.h plus an Android.bp that builds them
+# into /vendor/bin.  Run this after changing any of them here, then rebuild:
 #
 #	make -C tools/multikernel android
 #
 # or, by hand, from the Android tree:
 #
-#	m mkfb mkbridge mkdump
+#	m mkfb mkbridge mkdump mkkey
 #
 # mkfbfeed is not part of that copy: it only ever runs inside the spawn
 # instance and stays in the initramfs.
@@ -30,7 +30,7 @@ dest=${1:-$HOME/k3_android_17/android/device/rise/common/multikernel}
 	exit 1
 }
 
-for f in mkfb.c mkbridge.c mkdump.c mkfb_shared.h; do
+for f in mkfb.c mkbridge.c mkdump.c mkkey.c mkfb_shared.h; do
 	cp "$here/$f" "$dest/$f"
 	cmp -s "$here/$f" "$dest/$f" || {
 		echo "error: $f did not copy cleanly" >&2
@@ -38,4 +38,4 @@ for f in mkfb.c mkbridge.c mkdump.c mkfb_shared.h; do
 	}
 done
 
-echo "synced mkfb.c mkbridge.c mkdump.c mkfb_shared.h to $dest"
+echo "synced mkfb.c mkbridge.c mkdump.c mkkey.c mkfb_shared.h to $dest"
