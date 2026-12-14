@@ -75,10 +75,14 @@ endif
 CFLAGS		+= -O2 -Wall -static
 
 HOST_PROGS	:= mkfb mkbridge mkdump
+
+# Where the Android tree keeps its copy of the three host tools, the one an
+# Android.bp builds into /vendor/bin.
+ANDROID_MK_DIR	?= $(HOME)/k3_android_17/android/device/rise/common/multikernel
 BINARIES	:= $(addprefix $(OUT)/,$(HOST_PROGS)) $(OUT)/mkfbfeed
 
 NO_HEADER_GOALS	:= clean help headers k3config spawnconfig spawnkernel spawn \
-		   check-spawn check-clang
+		   check-spawn check-clang android
 ifneq ($(filter-out $(NO_HEADER_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(wildcard $(HDRS)/drm/drm_mode.h),)
 $(warning $(HDRS)/drm/drm_mode.h not found, run: make -C tools/multikernel headers)
@@ -220,6 +224,16 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init $(OUT)/mkfbfeed \
 	python3 $(SPAWN)/pack_initramfs.py $(ROOT) $@
 	gzip -t $@
 
+# Soong cannot read sources outside its own tree, so device/rise/common/
+# multikernel in the Android tree carries a copy of the four files below and an
+# Android.bp that builds mkfb, mkbridge and mkdump into /vendor/bin.  Those are
+# bionic dynamic binaries of about 14 KB, against ~1 MB for the static glibc
+# ones built here, and they are already in the image, so nothing has to be
+# pushed to run them.  mkfbfeed is not part of that copy: it only ever runs
+# inside the spawn instance, out of the initramfs.
+android:
+	sh $(CURDIR)/android/sync-aosp.sh $(ANDROID_MK_DIR)
+
 clean:
 	rm -rf $(OUT)
 
@@ -230,6 +244,8 @@ help:
 	@echo "spawnconfig    defconfig + k3_defconfig (build in this tree)"
 	@echo "spawnkernel    Image + dtbs with clang, for the spawn"
 	@echo "spawn          /init + initramfs for the spawn instance"
+	@echo "android        copy the three host tools into the Android tree"
 	@echo "clean          remove out/"
 
-.PHONY: all headers k3config spawnconfig spawnkernel spawn check-spawn check-clang clean help
+.PHONY: all headers k3config spawnconfig spawnkernel spawn check-spawn check-clang \
+	android clean help

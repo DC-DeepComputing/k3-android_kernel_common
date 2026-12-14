@@ -14,6 +14,7 @@ instance, and the helpers that put it on a panel.
 | `spawn/rootfs/` | spawn | `/etc/profile`, `/etc/motd` of the initramfs |
 | `mkfb_shared.h` | both | layout of the shared allocation |
 | `font8x16.h` | spawn | 8x16 glyphs, extracted from a PSF console font by `mkfont.py` |
+| `android/sync-aosp.sh` | host | copies the three host tools into the Android tree |
 
 The host allocates one region from its multikernel DMA heap and passes the
 physical address on the spawn kernel command line:
@@ -58,6 +59,27 @@ carried in the tree, so it is passed in.
 The two compilers are not the same compiler, and that is intentional:
 `riscv64-linux-gnu-gcc` builds these static user binaries, while everything on
 the kernel side is built with clang.  See the next section for why.
+
+## The three host tools are also in the Android image
+
+`mkfb`, `mkbridge` and `mkdump` are built by the Android tree as well, so they
+are in `/vendor/bin` from boot instead of having to be pushed first:
+
+	cd <aosp> && m mkfb mkbridge mkdump
+
+Those are bionic dynamic binaries, about 14 KB each, against ~1 MB for the
+static glibc ones this Makefile produces.  Both work on the board; the static
+ones stay because they also run from an initramfs and from a plain shell with
+no vendor partition mounted.
+
+Soong cannot compile sources outside its own tree, so
+`device/rise/common/multikernel` carries a copy of the four files and a small
+`Android.bp`.  After changing them here, refresh that copy:
+
+	make -C tools/multikernel android
+
+`mkfbfeed` is not part of that copy.  It only ever runs inside the spawn
+instance, out of the initramfs.
 
 ## The kernel side is built with clang
 
