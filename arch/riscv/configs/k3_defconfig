@@ -13,13 +13,16 @@
 # already, so merging this file into either base leaves the Android config
 # byte for byte unchanged.
 #
-# Two entries cannot land the same way on both bases, both for reasons outside
-# the fragment:
+# One entry cannot land the same way on both bases, for a reason outside the
+# fragment:
 #
 #   REALTEK_PHY                r8169 is built in on the plain defconfig and
 #                              selects it, so it comes out y there, not m.
-#   RISCV_ISA_V_UCOPY_THRESHOLD needs RISCV_ISA_V, i.e. TOOLCHAIN_HAS_V: the
-#                              Android clang build has it, riscv64 gcc does not.
+#
+# RISCV_ISA_V is deliberately not listed.  It defaults to y as soon as the
+# compiler takes -march=rv64imv, so both flows build the kernel with clang;
+# under a compiler without the V extension the symbol and UCOPY_THRESHOLD below
+# it drop out, and the resulting kernel is not the one the board runs.
 #
 # CONFIG_LOCALVERSION_AUTO is not set
 # CONFIG_SPI_SPACEMIT_K1 is not set
