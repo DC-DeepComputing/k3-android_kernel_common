@@ -75,9 +75,20 @@ static int mktty = -1;
 static int srv = -1;
 static int grabbed;
 static int ctrl, alt, shift;
+static int pending_grab;
 static long esc_at;
 static int esc_armed, esc_dirty;
 static volatile sig_atomic_t want_toggle, want_quit;
+
+static const int mod_codes[] = {
+	KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT,
+	KEY_LEFTSHIFT, KEY_RIGHTSHIFT,
+};
+/* modifiers Android currently has down (it only sees events while passive) */
+static unsigned int mod_bits;
+/* modifiers that were already down when the grab started: Android never
+ * saw their key-up, so it must be released from them explicitly */
+static unsigned int stuck_mods;
 
 static long now_ms(void)
 {
@@ -132,7 +143,7 @@ static int find_keyboard(const char *want)
 	int fd, i;
 
 	if (want) {
-		fd = open(want, O_RDONLY | O_NONBLOCK);
+		fd = open(want, O_RDWR | O_NONBLOCK);
 		if (fd < 0) {
 			say("mkkey: %s: %s", want, strerror(errno));
 			return -1;
@@ -142,7 +153,7 @@ static int find_keyboard(const char *want)
 
 	for (i = 0; i < 32; i++) {
 		snprintf(path, sizeof(path), "/dev/input/event%d", i);
-		fd = open(path, O_RDONLY | O_NONBLOCK);
+		fd = open(path, O_RDWR | O_NONBLOCK);
 		if (fd < 0)
 			continue;
 		if (!is_keyboard(fd)) {
@@ -158,6 +169,27 @@ static int find_keyboard(const char *want)
 	return -1;
 }
 
+/*
+ * Synthesize a key event on the keyboard device itself, the same way
+ * sendevent does.  Used only after the grab is gone, to clear a modifier
+ * that Android still believes is held.
+ */
+static void inject_key(int code, int value)
+{
+	struct input_event ev[2];
+
+	if (kbd < 0)
+		return;
+	memset(ev, 0, sizeof(ev));
+	ev[0].type = EV_KEY;
+	ev[0].code = code;
+	ev[0].value = value;
+	ev[1].type = EV_SYN;
+	ev[1].code = SYN_REPORT;
+	ev[1].value = 0;
+	(void)!write(kbd, ev, sizeof(ev));
+}
+
 static int set_grab(int on)
 {
 	if (grabbed == on)
@@ -167,12 +199,35 @@ static int set_grab(int on)
 		return -1;
 	}
 	grabbed = on;
-	/* Nothing is held while the keys are not ours. */
-	if (!on) {
-		ctrl = alt = shift = 0;
-		esc_armed = 0;
+	if (on) {
+		/* Android still has these down; it will not see their release
+		 * while we own the device */
+		stuck_mods = mod_bits;
+		say("mkkey: keyboard grabbed");
+		return 0;
 	}
-	say("mkkey: keyboard %s", on ? "grabbed" : "released");
+	/* Nothing is held while the keys are not ours. */
+	ctrl = alt = shift = 0;
+	esc_armed = 0;
+	pending_grab = 0;
+	mod_bits = 0;
+	/*
+	 * A modifier that was down when the grab started stayed down in
+	 * Android's input reader: its key-up came here instead.  The kernel
+	 * has already seen the physical release, so injecting just the up is
+	 * filtered out as a no-op; tap it down and up so Android's state is
+	 * cleared, otherwise every later key reaches it with Ctrl/Alt held and
+	 * typing on Android does nothing.
+	 */
+	for (int i = 0; i < (int)(sizeof(mod_codes) / sizeof(mod_codes[0]));
+	     i++) {
+		if (stuck_mods & (1u << i)) {
+			inject_key(mod_codes[i], 1);
+			inject_key(mod_codes[i], 0);
+		}
+	}
+	stuck_mods = 0;
+	say("mkkey: keyboard released");
 	return 0;
 }
 
@@ -431,6 +486,23 @@ static void handle_key(int code, int value)
 		mk_send(s, n);
 }
 
+/*
+ * A grab requested by the Ctrl+Alt+M hotkey is taken only once every key has
+ * come back up: grabbing on the M press would swallow the releases of Ctrl
+ * and Alt, and Android's input reader would keep those modifiers held after
+ * the keyboard is handed back.
+ */
+static void maybe_pending_grab(const struct input_event *ev)
+{
+	if (pending_grab && !grabbed && ev->value == 0 &&
+	    !ctrl && !alt && !shift) {
+		pending_grab = 0;
+		set_grab(1);
+		esc_armed = 0;
+		esc_dirty = 1;
+	}
+}
+
 static void handle_event(const struct input_event *ev)
 {
 	int down;
@@ -441,31 +513,46 @@ static void handle_event(const struct input_event *ev)
 		return;
 
 	down = ev->value != 0;
+	if (!grabbed) {
+		size_t i;
+
+		for (i = 0; i < sizeof(mod_codes) / sizeof(mod_codes[0]); i++) {
+			if (ev->code != mod_codes[i])
+				continue;
+			if (down)
+				mod_bits |= 1u << i;
+			else
+				mod_bits &= ~(1u << i);
+		}
+	}
 	switch (ev->code) {
 	case KEY_LEFTCTRL:
 	case KEY_RIGHTCTRL:
 		ctrl = down;
+		maybe_pending_grab(ev);
 		return;
 	case KEY_LEFTALT:
 	case KEY_RIGHTALT:
 		alt = down;
+		maybe_pending_grab(ev);
 		return;
 	case KEY_LEFTSHIFT:
 	case KEY_RIGHTSHIFT:
 		shift = down;
+		maybe_pending_grab(ev);
 		return;
 	}
 
 	if (!grabbed) {
 		/*
-		 * Still Android's keyboard: only the way out of Android is
+		 * Still Android's keyboard: only the way into the console is
 		 * looked for, everything else is left alone.
 		 */
 		if (down && hotkey_down() && ev->code == KEY_M) {
-			set_grab(1);
-			esc_armed = 0;
+			pending_grab = 1;
 			esc_dirty = 1;
 		}
+		maybe_pending_grab(ev);
 		return;
 	}
 	handle_key(ev->code, ev->value);
