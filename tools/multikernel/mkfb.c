@@ -357,6 +357,29 @@ static void drm_drain_events(struct mkdrm *c)
 
 /* ---- shared buffer ---------------------------------------------------- */
 
+/*
+ * Keep the dma-buf open for as long as this process lives: closing its last
+ * reference frees the pages.  The pages themselves are mapped through
+ * /dev/mem below, not through this fd.
+ */
+static int heap_hold_fd = -1;
+
+/*
+ * Copy rows out of the shared frame.  memcpy() into or out of these pages
+ * faults on this SoC (the wider/unaligned accesses it emits are not something
+ * the uncached mapping takes), so move 32-bit words with plain loads and
+ * stores; the offsets are all 4-byte aligned (stride 9024, pixel base 0x10000).
+ */
+static void copy_band(uint8_t *dst, const uint8_t *src, size_t len)
+{
+	volatile uint32_t *d = (volatile uint32_t *)dst;
+	const volatile uint32_t *s = (const volatile uint32_t *)src;
+	size_t n = len >> 2;
+
+	while (n--)
+		*d++ = *s++;
+}
+
 static void *heap_alloc(size_t len, uint64_t *phys, size_t *got)
 {
 	struct dma_heap_allocation_data data;
@@ -377,12 +400,7 @@ static void *heap_alloc(size_t len, uint64_t *phys, size_t *got)
 		return NULL;
 	}
 	close(fd);
-
-	p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, data.fd, 0);
-	if (p == MAP_FAILED) {
-		fprintf(stderr, "heap mmap: %s\n", strerror(errno));
-		return NULL;
-	}
+	heap_hold_fd = data.fd;
 
 	/* the heap logs every allocation; take the newest one */
 	*phys = 0;
@@ -414,6 +432,39 @@ static void *heap_alloc(size_t len, uint64_t *phys, size_t *got)
 			}
 			free(kbuf);
 		}
+	}
+
+	/*
+	 * Reach the pages the way the spawn does: through /dev/mem.  A mapping
+	 * of the dma-buf is cached, the instance's /dev/mem view is not, and
+	 * the two are not coherent: this CPU kept header/ack stores and pixel
+	 * lines in its cache while the spawn read or wrote DRAM directly.  The
+	 * spawn then sat at its ack gate (waiting for ack that this CPU had
+	 * already stored) and the panel showed old pixels until cache lines
+	 * happened to be evicted - both read as input taking seconds to show.
+	 * mkbridge already reaches the ring through /dev/mem for this reason.
+	 */
+	if (*phys) {
+		fd = open("/dev/mem", O_RDWR | O_SYNC);
+		if (fd >= 0) {
+			p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED,
+				 fd, (off_t)*phys);
+			if (p != MAP_FAILED)
+				return p;	/* keep fd open: pfnmap */
+			fprintf(stderr, "mmap /dev/mem 0x%llx: %s\n",
+				(unsigned long long)*phys, strerror(errno));
+			close(fd);
+		} else {
+			fprintf(stderr, "open /dev/mem: %s\n",
+				strerror(errno));
+		}
+	}
+
+	/* Fall back to the dma-buf mapping if /dev/mem is not usable. */
+	p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, heap_hold_fd, 0);
+	if (p == MAP_FAILED) {
+		fprintf(stderr, "heap mmap: %s\n", strerror(errno));
+		return NULL;
 	}
 	return p;
 }
@@ -471,6 +522,19 @@ static void draw_pattern(uint8_t *base, uint32_t pitch, uint32_t w, uint32_t h,
 	/* progress strip */
 	uint32_t pw = (uint32_t)((t % 8000) * w / 8000);
 	fill_rect(base, pitch, w, h, 0, 0, pw, 16, 0, 200, 255);
+}
+
+/*
+ * Standby frame while the spawn has not published anything yet: the console
+ * background and its header rule, nothing moving.  The old animated pattern
+ * (red gradient, sweeping white box, colour bars) showed for the seconds the
+ * spawn takes to load and publish, and read as a red screen with a wandering
+ * box and flashing.
+ */
+static void draw_waiting(uint8_t *base, uint32_t pitch, uint32_t w, uint32_t h)
+{
+	fill_rect(base, pitch, w, h, 0, 0, w, h, 0x14, 0x10, 0x10);
+	fill_rect(base, pitch, w, h, 0, 58, w, 64, 0x20, 0x80, 0xd0);
 }
 
 /* ---- main ------------------------------------------------------------- */
@@ -549,6 +613,20 @@ int main(int argc, char **argv)
 		fflush(stdout);
 	}
 
+	frame_a = c.map[0];
+	frame_b = c.map[1];
+
+	/*
+	 * Paint the standby frame before taking the CRTC over: the takeover
+	 * flips to fb[0] straight away and must not expose an uninitialised
+	 * buffer.  Both buffers get the same content so an early flip can not
+	 * show a stale one.  `pattern` mode keeps the animated test pattern.
+	 */
+	if (strcmp(mode, "pattern")) {
+		draw_waiting(frame_a, c.pitch, w, h);
+		draw_waiting(frame_b, c.pitch, w, h);
+	}
+
 	if (drm_takeover(&c)) {
 		fprintf(stderr, "takeover failed: %s\n", strerror(errno));
 		return 1;
@@ -559,8 +637,6 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	frame_a = c.map[0];
-	frame_b = c.map[1];
 	start = now_ms();
 
 	/*
@@ -576,7 +652,7 @@ int main(int argc, char **argv)
 		uint64_t t = now_ms() - start;
 
 		if (shm) {
-			struct mkfb_hdr *hdr = shm;
+			volatile struct mkfb_hdr *hdr = shm;
 
 			if (hdr->magic == MKFB_MAGIC && hdr->seq != seq_prev &&
 			    hdr->frame < 2) {
@@ -601,16 +677,11 @@ int main(int argc, char **argv)
 					size_t len = (size_t)(y1 - y0) * w * 4;
 					size_t off = (size_t)y0 * w * 4;
 
-					memcpy(frame_a + off, src, len);
-					memcpy(frame_b + off, src, len);
+					copy_band(frame_a + off, src, len);
+					copy_band(frame_b + off, src, len);
 				}
 				copied_seq = hdr->seq;
 				seq_prev = hdr->seq;
-				pending = 1;
-			} else if (hdr->magic != MKFB_MAGIC) {
-				/* spawn has not published yet: show something */
-				draw_pattern(frame_a, c.pitch, w, h, t);
-				draw_pattern(frame_b, c.pitch, w, h, t);
 				pending = 1;
 			}
 		} else {
@@ -640,15 +711,22 @@ int main(int argc, char **argv)
 		drm_drain_events(&c);
 		frames++;
 		/* tell spawn the published buffer is no longer being read */
-		if (shm && copied_seq)
-			((struct mkfb_hdr *)shm)->ack = copied_seq;
+		if (shm && copied_seq) {
+			((volatile struct mkfb_hdr *)shm)->ack = copied_seq;
+			/* uncached mapping: make the store visible to the spawn */
+			__sync_synchronize();
+		}
 
 		if (shm && dump_path && (frames % 60) == 30) {
 			FILE *df = fopen(dump_path, "wb");
 
 			if (df) {
+				uint32_t fr = ((volatile struct mkfb_hdr *)shm)->frame;
+
+				if (fr > 1)
+					fr = 0;
 				fwrite((uint8_t *)shm + MKFB_PIX_OFF +
-				       (size_t)((struct mkfb_hdr *)shm)->frame * w * h * 4,
+				       (size_t)fr * w * h * 4,
 				       1, (size_t)w * h * 4, df);
 				fclose(df);
 			}
@@ -656,8 +734,8 @@ int main(int argc, char **argv)
 
 		if (shm && (frames % 60) == 0) {
 			printf("seq=%u stage=%u\n",
-			       ((struct mkfb_hdr *)shm)->seq,
-			       ((struct mkfb_hdr *)shm)->fps);
+			       ((volatile struct mkfb_hdr *)shm)->seq,
+			       ((volatile struct mkfb_hdr *)shm)->fps);
 			fflush(stdout);
 		}
 

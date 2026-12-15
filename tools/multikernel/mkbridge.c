@@ -156,6 +156,7 @@ static void con_push(void *base, const uint8_t *p, uint32_t n)
 	}
 	__sync_synchronize();
 	h->con_head = head;
+	__sync_synchronize();
 }
 
 /*

@@ -17,6 +17,11 @@
  * the text grid into the frames.  Both counters are free-running 32-bit
  * values, so the ring is full when (head - tail) == size and never uses the
  * last byte.
+ *
+ * Both sides map the region uncached (/dev/mem, O_SYNC): the header and the
+ * pixels are shared through plain loads and stores, so a dma-buf mapping on
+ * one side and /dev/mem on the other are not coherent.  Copies out of the
+ * frames move 32-bit words; memcpy() on this mapping faults.
  */
 #ifndef MKFB_SHARED_H
 #define MKFB_SHARED_H
