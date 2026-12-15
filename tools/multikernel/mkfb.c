@@ -290,7 +290,7 @@ static int drm_flip(struct mkdrm *c, uint32_t fb)
 	return ioctl(c->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip);
 }
 
-static void drm_drain_events(struct mkdrm *c);
+static int drm_wait_flip(struct mkdrm *c);
 
 /*
  * Reuse the mode the composer already programmed on this CRTC. Taking the
@@ -328,7 +328,7 @@ static int drm_takeover(struct mkdrm *c)
 	if (ioctl(c->fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 &&
 	    crtc.mode_valid && crtc.fb_id) {
 		if (!drm_flip(c, c->fb[0])) {
-			drm_drain_events(c);
+			drm_wait_flip(c);
 			printf("took over a live crtc with a page flip, "
 			       "mode untouched\n");
 			return 0;
@@ -347,12 +347,32 @@ static int drm_takeover(struct mkdrm *c)
 	return 0;
 }
 
-static void drm_drain_events(struct mkdrm *c)
+/*
+ * Block until the pending page flip has completed.  The fd is O_NONBLOCK and
+ * a flip only tears down the old buffer at the next vblank; writing the
+ * buffer that was on screen before it is retired would corrupt the scanout,
+ * which shows up as blocks of the old and new frames mixed on the panel.
+ */
+static int drm_wait_flip(struct mkdrm *c)
 {
-	char buf[1024];
+	struct pollfd p = { .fd = c->fd, .events = POLLIN };
 
-	while (read(c->fd, buf, sizeof(buf)) > 0)
-		;
+	for (int tries = 0; tries < 100; tries++) {
+		char buf[256];
+		int r = poll(&p, 1, 10);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (r == 0)
+			continue;
+		while (read(c->fd, buf, sizeof(buf)) > 0)
+			;
+		return 0;
+	}
+	return -1;
 }
 
 /* ---- shared buffer ---------------------------------------------------- */
@@ -378,6 +398,24 @@ static void copy_band(uint8_t *dst, const uint8_t *src, size_t len)
 
 	while (n--)
 		*d++ = *s++;
+}
+
+/*
+ * Copy the rows the spawn marked dirty from its shared frame into one of the
+ * two DRM buffers.  The shared frame is tightly packed (w * 4) while the DRM
+ * buffer uses the pitch the driver picked, so go row by row.
+ */
+static void copy_rows(struct mkdrm *c, int idx, const void *shm,
+		      uint32_t frame, uint32_t y0, uint32_t y1,
+		      uint32_t w, uint32_t h)
+{
+	const uint8_t *src = (const uint8_t *)shm + MKFB_PIX_OFF +
+		(size_t)frame * w * h * 4;
+	uint8_t *dst = (uint8_t *)c->map[idx];
+
+	for (uint32_t y = y0; y < y1; y++)
+		copy_band(dst + (size_t)y * c->pitch,
+			  src + (size_t)y * w * 4, (size_t)w * 4);
 }
 
 static void *heap_alloc(size_t len, uint64_t *phys, size_t *got)
@@ -644,9 +682,17 @@ int main(int argc, char **argv)
 	 * every time round put a stale buffer on screen whenever spawn published
 	 * slower than this loop ran: the panel then alternated between two
 	 * generations of the frame, which reads as flicker.
+	 *
+	 * The new rows go into the hidden DRM buffer first and it is flipped
+	 * in; only once that flip has completed (the old buffer is retired) is
+	 * the same band copied into the buffer that was on screen, bringing
+	 * both to the same generation again.  Writing the buffer the CRTC is
+	 * still scanning out is what put mixed old/new blocks on the panel
+	 * while the console refreshed.
 	 */
 	int pending = 0;
 	uint32_t copied_seq = 0;
+	uint32_t py0 = 0, py1 = 0, pframe = 0;
 
 	while (!stop_flag) {
 		uint64_t t = now_ms() - start;
@@ -656,11 +702,6 @@ int main(int argc, char **argv)
 
 			if (hdr->magic == MKFB_MAGIC && hdr->seq != seq_prev &&
 			    hdr->frame < 2) {
-				/*
-				 * Copy only the rows spawn touched, into *both* DRM
-				 * buffers: they must stay identical or the next flip
-				 * would expose a stale region.
-				 */
 				uint32_t y0 = hdr->dirty_y0, y1 = hdr->dirty_y1;
 
 				if (y1 > (uint32_t)h)
@@ -669,17 +710,9 @@ int main(int argc, char **argv)
 					y0 = 0;
 					y1 = (uint32_t)h;
 				}
-				{
-					const uint8_t *src = (uint8_t *)shm +
-						MKFB_PIX_OFF +
-						(size_t)hdr->frame * w * h * 4 +
-						(size_t)y0 * w * 4;
-					size_t len = (size_t)(y1 - y0) * w * 4;
-					size_t off = (size_t)y0 * w * 4;
-
-					copy_band(frame_a + off, src, len);
-					copy_band(frame_b + off, src, len);
-				}
+				py0 = y0;
+				py1 = y1;
+				pframe = hdr->frame;
 				copied_seq = hdr->seq;
 				seq_prev = hdr->seq;
 				pending = 1;
@@ -697,24 +730,49 @@ int main(int argc, char **argv)
 			continue;
 		}
 
-		if (drm_flip(&c, c.cur ? c.fb[0] : c.fb[1])) {
-			if (errno == EBUSY) {
-				/* keep the frame pending, the buffer stays filled */
-				usleep(2000);
-				continue;
+		if (shm && copied_seq) {
+			/* the buffer that is off screen right now */
+			int target = c.cur ? 0 : 1;
+
+			copy_rows(&c, target, shm, pframe, py0, py1,
+				  w, (uint32_t)h);
+		}
+
+		{
+			int flipped = 0;
+
+			if (drm_flip(&c, c.cur ? c.fb[0] : c.fb[1])) {
+				if (errno == EBUSY) {
+					/* keep the frame pending, the buffer
+					 * stays filled */
+					usleep(2000);
+					continue;
+				}
+				fprintf(stderr, "page flip: %s\n",
+					strerror(errno));
+				drm_set_mode(&c, c.cur ? c.fb[0] : c.fb[1]);
+			} else {
+				flipped = 1;
 			}
-			fprintf(stderr, "page flip: %s\n", strerror(errno));
-			drm_set_mode(&c, c.cur ? c.fb[0] : c.fb[1]);
+			if (flipped)
+				drm_wait_flip(&c);
 		}
 		c.cur ^= 1;
+		if (shm && copied_seq) {
+			/* the buffer just retired from scanout: sync it too */
+			int other = c.cur ? 0 : 1;
+
+			copy_rows(&c, other, shm, pframe, py0, py1,
+				  w, (uint32_t)h);
+		}
 		pending = 0;
-		drm_drain_events(&c);
 		frames++;
 		/* tell spawn the published buffer is no longer being read */
 		if (shm && copied_seq) {
 			((volatile struct mkfb_hdr *)shm)->ack = copied_seq;
 			/* uncached mapping: make the store visible to the spawn */
 			__sync_synchronize();
+			copied_seq = 0;
 		}
 
 		if (shm && dump_path && (frames % 60) == 30) {
