@@ -97,6 +97,14 @@ CONFIG_SCSI_UFSHCD=y
 CONFIG_SCSI_UFSHCD_PLATFORM=y
 CONFIG_SCSI_UFS_SPACEMIT_K3=m
 CONFIG_SERIAL_EARLYCON_RISCV_SBI=y
+# gki_defconfig sets RUNTIME_UARTS=0, which makes serial8250_init() bail out
+# with -ENODEV: no ttyS0 console, and of_serial probes fail with -EINVAL.
+# The board needs the early boot console, so override it here.
+CONFIG_SERIAL_8250_RUNTIME_UARTS=4
+# The board eDP/DP controller needs the SpacemiT K3 INNO DP PHY.
+# gki_defconfig leaves it unset; keep the old tree-build value so
+# spacemit-inno-dp can probe and surfaceflinger can start.
+CONFIG_PHY_SPACEMIT_K3_INNO_DP=m
 CONFIG_SND_SIMPLE_CARD=m
 CONFIG_SND_SOC_ES8326=m
 CONFIG_SND_SOC_K1_I2S=m

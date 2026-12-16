@@ -94,6 +94,16 @@ static int spacemit_drm_dumb_create(struct drm_file *file,
 		return -ENOENT;
 
 	/*
+	 * Userspace paints dumb buffers through the mmap; the DPU scans them
+	 * out through its DMMU, which does not snoop the CPU caches.  A
+	 * cached mapping leaves fresh stores in the CPU cache (RISC-V CMO is
+	 * privileged), so small updates such as the console cursor cell keep
+	 * showing stale DRAM words on the panel, torn into blocks.  Map dumb
+	 * buffers write-combine so every store reaches memory in order.
+	 */
+	to_drm_gem_shmem_obj(obj)->map_wc = true;
+
+	/*
 	 * shmem clears new pages through the cached linear map, and PRIME
 	 * hands them to importers without any cache maintenance. Map them for
 	 * the DPU right away so the zeroes reach memory before the GPU renders

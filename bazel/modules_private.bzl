@@ -176,6 +176,7 @@ _K3_RISCV64_MODULES_LIST = [
     "drivers/net/wireless/realtek/rtw89/rtw89_pci.ko",
     "drivers/nvmem/spacemit-efuse.ko",
     "drivers/pci/controller/dwc/pcie-spacemit-k1.ko",
+    "drivers/phy/spacemit/phy-k3-inno-dp.ko",
     "drivers/phy/spacemit/phy-k3-pcie.ko",
     "drivers/phy/spacemit/phy-k3-usb3.ko",
     "drivers/phy/spacemit/phy-spacemit-k1x-combphy.ko",
