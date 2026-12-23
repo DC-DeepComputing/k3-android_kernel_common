@@ -54,9 +54,18 @@ OUT		?= $(CURDIR)/out
 SPAWN		:= $(CURDIR)/spawn
 ROOT		:= $(OUT)/spawn/root
 
-# A static riscv64 busybox for the spawn rootfs.  Not carried in the tree: it is
-# a build product, 1.9 MB of it.
-BUSYBOX		?=
+# A static riscv64 busybox for the spawn rootfs.  Built from the official
+# busybox.net release tarball (downloaded on demand and SHA-256 verified) plus
+# the config carried in $(SPAWN)/busybox/; the tarball itself is not tracked in
+# git.  Override BUSYBOX=/path on the command line only for a quick local test;
+# the default is built by the busybox target below.
+BUSYBOX_SRC	:= $(SPAWN)/busybox
+BUSYBOX_VER	:= 1.38.0
+BUSYBOX_URL	:= https://busybox.net/downloads/busybox-$(BUSYBOX_VER).tar.bz2
+BUSYBOX_SHA256	:= 34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2
+BUSYBOX_TAR	:= $(OUT)/dl/busybox-$(BUSYBOX_VER).tar.bz2
+BUSYBOX_CFG	:= $(BUSYBOX_SRC)/busybox.config
+BUSYBOX		?= $(OUT)/busybox
 
 # The kernel side is built with clang.  TOOLCHAIN=gcc still works for a quick
 # check, but it cannot enable the V extension, so the config it resolves is not
@@ -82,7 +91,7 @@ ANDROID_MK_DIR	?= $(HOME)/k3_android_17/android/device/rise/common/multikernel
 BINARIES	:= $(addprefix $(OUT)/,$(HOST_PROGS)) $(OUT)/mkfbfeed
 
 NO_HEADER_GOALS	:= clean help headers k3config spawnconfig spawnkernel spawn \
-		   check-spawn check-clang android
+		   check-spawn check-clang android board-dtbs host-tools busybox
 ifneq ($(filter-out $(NO_HEADER_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(wildcard $(HDRS)/drm/drm_mode.h),)
 $(warning $(HDRS)/drm/drm_mode.h not found, run: make -C tools/multikernel headers)
@@ -205,15 +214,26 @@ check-spawn:
 		echo "       so there is no /dev/dma_heap/multikernel for mkfb to"; \
 		echo "       allocate the shared frame from."; \
 		echo "       run: make -C tools/multikernel spawnconfig"; exit 1; }
-	@test -n "$(BUSYBOX)" || { \
-		echo "error: set BUSYBOX=/path/to/static-riscv64-busybox"; exit 1; }
-	@test -x "$(BUSYBOX)" || { \
-		echo "error: $(BUSYBOX) is not executable"; exit 1; }
+
+busybox: $(OUT)/busybox
+
+$(BUSYBOX_TAR):
+	mkdir -p $(dir $@)
+	@ok=0; for i in 1 2 3; do \
+		rm -f $@; \
+		curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 20 -o $@ $(BUSYBOX_URL) && { ok=1; break; }; \
+		sleep 2; \
+		done; [ "$$ok" = 1 ]
+	echo "$(BUSYBOX_SHA256)  $@" | sha256sum -c -
+
+$(OUT)/busybox: $(BUSYBOX_TAR) $(BUSYBOX_CFG) $(BUSYBOX_SRC)/build.sh | $(OUT)
+	bash $(SPAWN)/busybox/build.sh $(OUT)/busybox $(BUSYBOX_TAR)
+
 
 $(OUT)/init: $(SPAWN)/spawn_shell_init.c | $(OUT)
 	$(CC) $(CFLAGS) -o $@ $<
 
-$(OUT)/initramfs.cpio.gz: $(OUT)/init $(OUT)/mkfbfeed \
+$(OUT)/initramfs.cpio.gz: $(OUT)/init $(OUT)/mkfbfeed $(BUSYBOX) \
 			  $(SPAWN)/pack_initramfs.py \
 			  $(SPAWN)/rootfs/etc/profile $(SPAWN)/rootfs/etc/motd
 	rm -rf $(ROOT)
@@ -234,12 +254,35 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init $(OUT)/mkfbfeed \
 # bionic dynamic binaries of about 14 KB, against ~1 MB for the static glibc
 # ones built here, and they are already in the image, so nothing has to be
 # pushed to run them.  mkfbfeed is not part of that copy: it only ever runs
+# Board deployment assets: the baseline resource split and the spawn0
+# instance overlay.  The .dtb/.dtbo are what mk_up.sh writes to kernfs; keep
+# them in the tree so a fresh flash does not depend on a scratch directory.
+# AOSP's dtc is used: the host has no dtc installed.
+DTC		?= $(HOME)/k3_android_17/android/prebuilts/misc/linux-x86/dtc/dtc
+BOARD		:= $(CURDIR)/board
+board-dtbs:
+	$(DTC) -I dts -O dtb -o $(BOARD)/baseline.dtb $(BOARD)/baseline.dts
+	$(DTC) -I dts -O dtb -o $(BOARD)/instance-create.dtbo $(BOARD)/instance-create.dts
+	@echo "built $(BOARD)/baseline.dtb and instance-create.dtbo"
+
+# kerf: minimal static riscv64 userspace for the multikernel kexec/reboot ABI.
+# Built from source instead of depending on a scratch-tree binary; static so
+# it runs before the spawn instance has any dynamic loader available.
+# The binary is placed in board/kerf and picked up by mk_rebuild_all.sh.
+host-tools:
+	$(CC) -static -O2 -Wall -g -o $(BOARD)/kerf $(BOARD)/kerf.c
+	@echo "built $(BOARD)/kerf"
+
 # inside the spawn instance, out of the initramfs.
 android:
 	sh $(CURDIR)/android/sync-aosp.sh $(ANDROID_MK_DIR)
 
 clean:
-	rm -rf $(OUT)
+	@if ! rm -rf $(OUT) 2>/dev/null; then \
+		echo "out/ has root-owned files, retrying with sudo"; \
+		sudo -n rm -rf $(OUT); \
+	fi
+	@rm -rf $(OUT) 2>/dev/null || true
 
 help:
 	@echo "all            host tools (mkfb, mkbridge, mkdump) + mkfbfeed"
@@ -247,9 +290,12 @@ help:
 	@echo "k3config       gki_defconfig + k3_defconfig (what Android uses)"
 	@echo "spawnconfig    defconfig + k3_defconfig (build in this tree)"
 	@echo "spawnkernel    Image + dtbs with clang, for the spawn"
+	@echo "board-dtbs    compile baseline.dtb / instance-create.dtbo from board/*.dts"
+	@echo "host-tools    build static riscv64 kerf from board/kerf.c"
+	@echo "busybox        static riscv64 busybox from busybox.net $(BUSYBOX_VER) + $(SPAWN)/busybox/busybox.config"
 	@echo "spawn          /init + initramfs for the spawn instance"
 	@echo "android        copy the three host tools into the Android tree"
 	@echo "clean          remove out/"
 
 .PHONY: all headers k3config spawnconfig spawnkernel spawn check-spawn check-clang \
-	android clean help
+	android clean help host-tools board-dtbs busybox

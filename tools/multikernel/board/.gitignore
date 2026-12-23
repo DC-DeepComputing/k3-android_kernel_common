@@ -1,0 +1,2 @@
+# kerf is built from kerf.c by 'make host-tools'; do not track the binary.
+/kerf

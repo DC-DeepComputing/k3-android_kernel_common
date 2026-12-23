@@ -1,0 +1,23 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * Create instance "spawn0" (id 1) and hand it one hart and 256MB out of the
+ * pool, in a single transaction.
+ */
+/ {
+	fragment@0 {
+		target-path = "/instances";
+		__overlay__ {
+			instance-create {
+				instance-name = "spawn0";
+				id = <1>;
+				resources {
+					memory-bytes = <0x0 0x10000000>;	/* 256MB */
+					cpus = <0x0 0x1>;
+					numa-nodes = <0>;
+				};
+			};
+		};
+	};
+};
