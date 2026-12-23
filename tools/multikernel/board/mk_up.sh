@@ -66,5 +66,11 @@ sleep 2
 sleep 3
 echo "spawn0: $(cat /sys/fs/multikernel/instances/spawn0/status 2>/dev/null)"
 
+# Keyboard handover daemon: Ctrl+Alt+M / Esc Esc / Ctrl+] toggle the USB keyboard
+# between Android and the spawn console via mkbridge's socket.  It reconnects on
+# demand, so starting it just before mkbridge is safe.
+pkill -x mkkey 2>/dev/null
+./mkkey > logs/mkkey.log 2>&1 &
+
 echo "starting bridge"
 exec ./mkbridge --tty /dev/ttyS1 --inst 1 --tee spawn_console.log -v
