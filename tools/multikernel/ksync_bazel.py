@@ -27,6 +27,10 @@ BZ = WS + "/bazel-bin/common/kernel_riscv64_k3"
 P = BASE + "/android/device/rise/spacemit/kernel/mainline"
 ACTIVE_DIRS = ("ramdisk", "vendor_dlkm", "system_dlkm")
 
+# Modules enabled by k3_defconfig for the M.2 Intel AX210 card, picked up by
+# BOARD_VENDOR_KERNEL_MODULES' wildcard without committing prebuilt .ko blobs.
+EXTRA_VENDOR_MODULES = ("iwlwifi.ko", "iwlmvm.ko")
+
 WANTED_NAMES = (
     "Image", "Image.gz", "Image.lz4", "System.map",
     "modules.builtin", "modules.builtin.modinfo", "vmlinux.symvers",
@@ -98,6 +102,21 @@ def main():
             continue
         shutil.copyfile(src, os.path.join(P, rel))
         copied.append(rel)
+
+    # Extra driver modules not in the tracked prebuilt manifest yet.
+    for base in EXTRA_VENDOR_MODULES:
+        cands = idx.get(base, [])
+        if not cands:
+            missing.append("vendor_dlkm/" + base)
+            continue
+        src, amb = pick("vendor_dlkm/" + base, cands)
+        if src is None:
+            ambiguous.append(("vendor_dlkm/" + base, amb))
+            continue
+        dst = os.path.join(P, "vendor_dlkm", base)
+        if not os.path.isfile(dst) or open(src, "rb").read() != open(dst, "rb").read():
+            shutil.copyfile(src, dst)
+            copied.append("vendor_dlkm/" + base)
 
     # Also refresh matching legacy root .ko so nothing in the tree is stale.
     for rel in tracked:
