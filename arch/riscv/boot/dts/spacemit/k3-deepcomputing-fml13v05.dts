@@ -554,3 +554,24 @@
 		};
 	};
 };
+
+/* ---------- M.2 PCIe Wi-Fi (port E / pcie4, RTL8852BE) ---------- */
+/* WLAN_EN (rfkill-gpio) and WLAN_3V3 are already described above; enable
+ * the PCIe controller and PHY so the card enumerates and rtw89_8852be can
+ * bind to it.  The pinctrl and 3V3 supply match the vendor BSP.
+ */
+&pcie4_phy {
+	status = "okay";
+};
+
+&pcie4_port {
+	phys = <&pcie4_phy>;
+	vpcie3v3-supply = <&reg_wlan_3v3>;
+};
+
+&pcie4 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pcie4_0_cfg>;
+	vpcie3v3-supply = <&reg_wlan_3v3>;
+	status = "okay";
+};
