@@ -7,6 +7,10 @@ RUNDIR=/data/local/tmp/mk
 VENDOR_MK=/vendor/multikernel
 VENDOR_BIN=/vendor/bin
 mkdir -p "$RUNDIR/logs" || exit 1
+# init starts this service with umask 077, but the spawn-console app
+# (an unprivileged uid) has to reach mkkey.sock / mkbridge.sock in
+# $RUNDIR; the sockets are 0666, so the directory only needs +x.
+chmod 755 "$RUNDIR" || exit 1
 cd "$RUNDIR" || exit 1
 exec >> logs/mk_up.log 2>&1
 echo "=== mk_up start: $(date)"
