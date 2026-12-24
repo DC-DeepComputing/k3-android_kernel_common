@@ -61,7 +61,7 @@ fi
 sleep 2
 ./kerf unload 1 ./Image 2>/dev/null
 ./kerf load 1 ./Image ./initramfs.cpio.gz \
-	"earlycon=sbi keep_bootcon rdinit=/init$FEED"
+	"earlycon=sbi keep_bootcon console=mktty0 rdinit=/init$FEED"
 ./kerf exec 1
 sleep 3
 echo "spawn0: $(cat /sys/fs/multikernel/instances/spawn0/status 2>/dev/null)"
@@ -73,4 +73,19 @@ pkill -x mkkey 2>/dev/null
 ./mkkey > logs/mkkey.log 2>&1 &
 
 echo "starting bridge"
-exec ./mkbridge --tty /dev/ttyS1 --inst 1 --tee spawn_console.log -v
+rm -f mkbridge.sock
+./mkbridge --tty /dev/ttyS1 --inst 1 --fb "$PHYS" --tee spawn_console.log -v &
+BRIDGE_PID=$!
+
+# The spawn shell prints its banner before mkbridge binds /dev/mktty, so
+# those early bytes are dropped by the host driver.  Nudge the shell once
+# after the bridge listens so the shared framebuffer shows the prompt.
+i=0
+while [ $i -lt 25 ]; do
+	[ -S mkbridge.sock ] && break
+	i=$((i + 1))
+	sleep 0.2
+done
+printf '\n' | nc -U mkbridge.sock
+
+wait "$BRIDGE_PID"
