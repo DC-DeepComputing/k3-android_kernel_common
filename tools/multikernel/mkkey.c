@@ -35,6 +35,11 @@
  *
  * A unix socket next to the binary takes the same commands, so a program
  * without root can drive it: /data/local/tmp/mk/mkkey.sock, mode 0666.
+ *
+ * A USB keyboard may expose more than one evdev node (mouse, media keys,
+ * full keyboard).  Only the complete alphanumeric interfaces are taken, and
+ * all of them are polled together, so a second event node carrying the real
+ * key input is never missed by picking the wrong first match.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -59,6 +64,7 @@
 #define DEF_SOCK	"/data/local/tmp/mk/mkkey.sock"
 #define ESC_MS		600
 #define BUF_SZ		256
+#define MAX_KBDS	8
 
 static const char *opt_tty = DEF_TTY;
 static const char *opt_inst = DEF_INST;
@@ -70,7 +76,9 @@ static int opt_esc_ms = ESC_MS;
 static int opt_bs = 0x7f;
 static int opt_grab_on_start;
 
-static int kbd = -1;
+static int kbds[MAX_KBDS];
+static int nkbd;
+static unsigned int kbd_stuck_mods[MAX_KBDS];
 static int mktty = -1;
 static int srv = -1;
 static int grabbed;
@@ -86,9 +94,6 @@ static const int mod_codes[] = {
 };
 /* modifiers Android currently has down (it only sees events while passive) */
 static unsigned int mod_bits;
-/* modifiers that were already down when the grab started: Android never
- * saw their key-up, so it must be released from them explicitly */
-static unsigned int stuck_mods;
 
 static long now_ms(void)
 {
@@ -116,18 +121,64 @@ static void die(const char *what)
 
 /* ------------------------------------------------------------- keyboard */
 
+#define KEY_WORDS ((KEY_MAX + 1 + 8 * sizeof(long) - 1) / (8 * sizeof(long)))
+
+static int has_key(const unsigned long *keys, int k)
+{
+	return (keys[k / (8 * sizeof(long))] >>
+		(k % (8 * sizeof(long)))) & 1;
+}
+
+/* evdev letter keycodes are in physical row order, not alphabetical. */
+static const int letter_keys[] = {
+	KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P,
+	KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L,
+	KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M,
+};
+
 static int is_keyboard(int fd)
 {
-	unsigned long keys[(KEY_MAX + 1 + 8 * sizeof(long) - 1) /
-			   (8 * sizeof(long))];
+	unsigned long keys[KEY_WORDS];
+	size_t i;
+	int k;
 
 	memset(keys, 0, sizeof(keys));
 	if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0)
 		return 0;
-#define HAS(k) (keys[(k) / (8 * sizeof(long))] >> ((k) % (8 * sizeof(long))) & 1)
-	/* A mouse has buttons, a keyboard has letters. */
-	return HAS(KEY_A) && HAS(KEY_Z) && HAS(KEY_ENTER) && HAS(KEY_SPACE);
-#undef HAS
+	/*
+	 * Require a complete alphanumeric key set.  A mouse, consumer-control
+	 * or partial-interface node can advertise a handful of keys including
+	 * A, Z, Enter and Space without ever producing normal typing; checking
+	 * all letters and digits keeps those out.
+	 */
+	for (i = 0; i < sizeof(letter_keys) / sizeof(letter_keys[0]); i++)
+		if (!has_key(keys, letter_keys[i]))
+			return 0;
+	for (k = KEY_1; k <= KEY_0; k++)
+		if (!has_key(keys, k))
+			return 0;
+	return has_key(keys, KEY_ENTER) && has_key(keys, KEY_SPACE) &&
+	       has_key(keys, KEY_ESC) && has_key(keys, KEY_BACKSPACE) &&
+	       has_key(keys, KEY_TAB);
+}
+
+static int key_count(int fd)
+{
+	unsigned long keys[KEY_WORDS];
+	int i, n = 0;
+
+	memset(keys, 0, sizeof(keys));
+	if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0)
+		return 0;
+	for (i = 0; i < KEY_WORDS; i++) {
+		unsigned long w = keys[i];
+
+		while (w) {
+			n += w & 1;
+			w >>= 1;
+		}
+	}
+	return n;
 }
 
 static void kbd_name(int fd, char *out, size_t len)
@@ -137,7 +188,7 @@ static void kbd_name(int fd, char *out, size_t len)
 		snprintf(out, len, "?");
 }
 
-static int find_keyboard(const char *want)
+static int find_keyboards(const char *want)
 {
 	char path[64], name[128];
 	int fd, i;
@@ -148,10 +199,11 @@ static int find_keyboard(const char *want)
 			say("mkkey: %s: %s", want, strerror(errno));
 			return -1;
 		}
-		return fd;
+		kbds[nkbd++] = fd;
+		return 0;
 	}
 
-	for (i = 0; i < 32; i++) {
+	for (i = 0; i < 32 && nkbd < MAX_KBDS; i++) {
 		snprintf(path, sizeof(path), "/dev/input/event%d", i);
 		fd = open(path, O_RDWR | O_NONBLOCK);
 		if (fd < 0)
@@ -162,11 +214,15 @@ static int find_keyboard(const char *want)
 		}
 		kbd_name(fd, name, sizeof(name));
 		if (opt_verbose)
-			say("mkkey: %s is \"%s\"", path, name);
-		return fd;
+			say("mkkey: %s is \"%s\" (%d keys)", path, name,
+			    key_count(fd));
+		kbds[nkbd++] = fd;
 	}
-	say("mkkey: no keyboard found under /dev/input");
-	return -1;
+	if (!nkbd) {
+		say("mkkey: no keyboard found under /dev/input");
+		return -1;
+	}
+	return 0;
 }
 
 /*
@@ -174,12 +230,10 @@ static int find_keyboard(const char *want)
  * sendevent does.  Used only after the grab is gone, to clear a modifier
  * that Android still believes is held.
  */
-static void inject_key(int code, int value)
+static void inject_key(int fd, int code, int value)
 {
 	struct input_event ev[2];
 
-	if (kbd < 0)
-		return;
 	memset(ev, 0, sizeof(ev));
 	ev[0].type = EV_KEY;
 	ev[0].code = code;
@@ -187,22 +241,28 @@ static void inject_key(int code, int value)
 	ev[1].type = EV_SYN;
 	ev[1].code = SYN_REPORT;
 	ev[1].value = 0;
-	(void)!write(kbd, ev, sizeof(ev));
+	(void)!write(fd, ev, sizeof(ev));
 }
 
 static int set_grab(int on)
 {
+	int i, j;
+
 	if (grabbed == on)
 		return 0;
-	if (ioctl(kbd, EVIOCGRAB, (void *)(long)on) < 0) {
-		say("mkkey: EVIOCGRAB %d: %s", on, strerror(errno));
-		return -1;
+	for (i = 0; i < nkbd; i++) {
+		if (ioctl(kbds[i], EVIOCGRAB, (void *)(long)on) < 0) {
+			say("mkkey: EVIOCGRAB %d on fd %d: %s", on,
+			    kbds[i], strerror(errno));
+			return -1;
+		}
 	}
 	grabbed = on;
 	if (on) {
 		/* Android still has these down; it will not see their release
 		 * while we own the device */
-		stuck_mods = mod_bits;
+		for (i = 0; i < nkbd; i++)
+			kbd_stuck_mods[i] = mod_bits;
 		say("mkkey: keyboard grabbed");
 		return 0;
 	}
@@ -219,14 +279,16 @@ static int set_grab(int on)
 	 * cleared, otherwise every later key reaches it with Ctrl/Alt held and
 	 * typing on Android does nothing.
 	 */
-	for (int i = 0; i < (int)(sizeof(mod_codes) / sizeof(mod_codes[0]));
-	     i++) {
-		if (stuck_mods & (1u << i)) {
-			inject_key(mod_codes[i], 1);
-			inject_key(mod_codes[i], 0);
+	for (i = 0; i < nkbd; i++) {
+		for (j = 0; j < (int)(sizeof(mod_codes) / sizeof(mod_codes[0]));
+		     j++) {
+			if (kbd_stuck_mods[i] & (1u << j)) {
+				inject_key(kbds[i], mod_codes[j], 1);
+				inject_key(kbds[i], mod_codes[j], 0);
+			}
 		}
+		kbd_stuck_mods[i] = 0;
 	}
-	stuck_mods = 0;
 	say("mkkey: keyboard released");
 	return 0;
 }
@@ -695,7 +757,8 @@ static int cmd_list(void)
 			continue;
 		kbd_name(fd, name, sizeof(name));
 		if (is_keyboard(fd)) {
-			printf("%s\t%s\tkeyboard\n", path, name);
+			printf("%s\t%s\tkeyboard (%d keys)\n", path, name,
+			       key_count(fd));
 			found++;
 		} else if (opt_verbose) {
 			printf("%s\t%s\t-\n", path, name);
@@ -758,12 +821,11 @@ static int cmd_rx(int secs)
 
 static int cmd_run(void)
 {
-	struct pollfd pfd[2];
+	struct pollfd pfd[MAX_KBDS + 1];
 	struct sigaction sa;
-	int nfd = 0;
+	int nfd = 0, srv_idx = -1, i;
 
-	kbd = find_keyboard(opt_dev);
-	if (kbd < 0)
+	if (find_keyboards(opt_dev) < 0)
 		return 1;
 
 	memset(&sa, 0, sizeof(sa));
@@ -784,9 +846,12 @@ static int cmd_run(void)
 	if (opt_grab_on_start)
 		set_grab(1);
 
-	pfd[nfd].fd = kbd;
-	pfd[nfd++].events = POLLIN;
+	for (i = 0; i < nkbd; i++) {
+		pfd[nfd].fd = kbds[i];
+		pfd[nfd++].events = POLLIN;
+	}
 	if (srv >= 0) {
+		srv_idx = nfd;
 		pfd[nfd].fd = srv;
 		pfd[nfd++].events = POLLIN;
 	}
@@ -794,7 +859,7 @@ static int cmd_run(void)
 	for (;;) {
 		struct input_event ev[16];
 		ssize_t n;
-		size_t i;
+		size_t j;
 
 		if (poll(pfd, (nfds_t)nfd, 500) < 0) {
 			if (errno == EINTR)
@@ -807,22 +872,26 @@ static int cmd_run(void)
 			want_toggle = 0;
 			set_grab(!grabbed);
 		}
-		if (srv >= 0 && (pfd[nfd - 1].revents & POLLIN))
+		if (srv_idx >= 0 && (pfd[srv_idx].revents & POLLIN))
 			sock_handle();
-		if (!(pfd[0].revents & POLLIN))
-			continue;
-
-		n = read(kbd, ev, sizeof(ev));
-		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN)
+		for (i = 0; i < nkbd; i++) {
+			if (!(pfd[i].revents & POLLIN))
 				continue;
-			die("read keyboard");
+
+			n = read(kbds[i], ev, sizeof(ev));
+			if (n < 0) {
+				if (errno == EINTR || errno == EAGAIN)
+					continue;
+				die("read keyboard");
+			}
+			for (j = 0; j < (size_t)n / sizeof(ev[0]); j++)
+				handle_event(&ev[j]);
 		}
-		for (i = 0; i < (size_t)n / sizeof(ev[0]); i++)
-			handle_event(&ev[i]);
 	}
 
 	set_grab(0);
+	for (i = 0; i < nkbd; i++)
+		close(kbds[i]);
 	if (srv >= 0) {
 		close(srv);
 		unlink(opt_sock);
