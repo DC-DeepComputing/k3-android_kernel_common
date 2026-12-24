@@ -9,11 +9,12 @@ build needs only the repository.
   `/sys/fs/multikernel/device_tree`.
 - `instance-create.dts` -- overlay that creates instance `spawn0` (id 1)
   and lends it hart 1 and 256MB from the pool.
-- `mk_up.sh` -- the init service script installed at
-  `/data/local/tmp/mk/mk_up.sh`. Applies the two binaries above, allocates
-  the 32MB shared framebuffer, loads and execs the spawn kernel, then
-  execs `mkbridge`. Keep it LF: CRLF makes init restart the service in a
-  loop.
+- `mk_up.sh` -- the init service script installed at `/vendor/bin/mk_up.sh`.
+  Applies the two binaries above, allocates the 32MB shared framebuffer,
+  loads and execs the spawn kernel, then waits on `mkbridge`. All payload
+  comes from `/vendor/multikernel` and `/vendor/bin`; only runtime state
+  (logs and sockets) lives in `/data/local/tmp/mk`. Keep it LF: CRLF makes
+  init restart the service in a loop.
 - `kerf.c` -- source of the static riscv64 `kerf` helper used by `mk_up.sh`
   to load/halt/exec a spawn instance through the multikernel kexec ABI.
 
@@ -36,6 +37,9 @@ toolchain build.
 
 ## Deploy
 
-`mk_rebuild_all.sh` copies these files into
-`~/flash_package/android/mk_payload/`; the local `mk_flash_board.sh`
-pushes them to `/data/local/tmp/mk/` on the board.
+`mk_rebuild_all.sh` stages the clean-built `Image`, `initramfs.cpio.gz`,
+`kerf`, `baseline.dtb`, `instance-create.dtbo` into
+`device/rise/common/multikernel/prebuilt/` and syncs `mk_up.sh` to
+`device/rise/spacemit/k3/mk_up.sh`.  AOSP's `PRODUCT_COPY_FILES` and
+`prebuilt_bin kerf` install all of them under `/vendor`, so flashing the
+images alone brings up spawn with no adb push.
