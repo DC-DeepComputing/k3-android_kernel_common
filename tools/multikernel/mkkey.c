@@ -79,6 +79,7 @@ static int opt_grab_on_start;
 static int kbds[MAX_KBDS];
 static int nkbd;
 static unsigned int kbd_stuck_mods[MAX_KBDS];
+static char kbd_path[MAX_KBDS][64];
 static int mktty = -1;
 static int srv = -1;
 static int grabbed;
@@ -188,41 +189,95 @@ static void kbd_name(int fd, char *out, size_t len)
 		snprintf(out, len, "?");
 }
 
-static int find_keyboards(const char *want)
+static void kbd_remove(int i)
 {
-	char path[64], name[128];
-	int fd, i;
+	int j;
 
-	if (want) {
-		fd = open(want, O_RDWR | O_NONBLOCK);
-		if (fd < 0) {
-			say("mkkey: %s: %s", want, strerror(errno));
-			return -1;
-		}
-		kbds[nkbd++] = fd;
+	if (kbds[i] >= 0)
+		close(kbds[i]);
+	for (j = i + 1; j < nkbd; j++) {
+		kbds[j - 1] = kbds[j];
+		memcpy(kbd_path[j - 1], kbd_path[j], sizeof(kbd_path[0]));
+		kbd_stuck_mods[j - 1] = kbd_stuck_mods[j];
+	}
+	nkbd--;
+	if (!nkbd)
+		grabbed = 0;
+}
+
+static int kbd_add(const char *path, int announce)
+{
+	struct stat st, fst;
+	char name[128];
+	int fd;
+
+	fd = open(path, O_RDWR | O_NONBLOCK);
+	if (fd < 0)
 		return 0;
+	/* The node can be replaced between the scan and the open. */
+	if (fstat(fd, &fst) < 0 || stat(path, &st) < 0 ||
+	    st.st_dev != fst.st_dev || st.st_ino != fst.st_ino ||
+	    !is_keyboard(fd)) {
+		close(fd);
+		return 0;
+	}
+	kbd_name(fd, name, sizeof(name));
+	kbds[nkbd] = fd;
+	snprintf(kbd_path[nkbd], sizeof(kbd_path[0]), "%s", path);
+	kbd_stuck_mods[nkbd] = grabbed ? mod_bits : 0;
+	nkbd++;
+	if (grabbed)
+		ioctl(fd, EVIOCGRAB, (void *)1L);
+	if (announce)
+		say("mkkey: %s is \"%s\" (%d keys)", path, name,
+		    key_count(fd));
+	return 1;
+}
+
+/*
+ * Reconcile the open keyboards with /dev/input.  A node whose device was
+ * unregistered is dropped, and a keyboard that enumerates later (at boot,
+ * or after being unplugged and plugged back into another port) is picked
+ * up on the next scan.  Re-enumeration usually gives it a new event number,
+ * so a device is matched by the identity of its node, not by its path.
+ */
+static void scan_keyboards(void)
+{
+	char path[64];
+	struct stat st, fst;
+	int i, j;
+
+	for (i = 0; i < nkbd; ) {
+		int same = stat(kbd_path[i], &st) == 0 &&
+			   fstat(kbds[i], &fst) == 0 &&
+			   st.st_dev == fst.st_dev &&
+			   st.st_ino == fst.st_ino;
+
+		if (same) {
+			i++;
+			continue;
+		}
+		say("mkkey: %s went away", kbd_path[i]);
+		kbd_remove(i);
+	}
+
+	if (opt_dev) {
+		for (j = 0; j < nkbd; j++)
+			if (!strcmp(kbd_path[j], opt_dev))
+				return;
+		kbd_add(opt_dev, 1);
+		return;
 	}
 
 	for (i = 0; i < 32 && nkbd < MAX_KBDS; i++) {
 		snprintf(path, sizeof(path), "/dev/input/event%d", i);
-		fd = open(path, O_RDWR | O_NONBLOCK);
-		if (fd < 0)
+		for (j = 0; j < nkbd; j++)
+			if (!strcmp(kbd_path[j], path))
+				break;
+		if (j < nkbd)
 			continue;
-		if (!is_keyboard(fd)) {
-			close(fd);
-			continue;
-		}
-		kbd_name(fd, name, sizeof(name));
-		if (opt_verbose)
-			say("mkkey: %s is \"%s\" (%d keys)", path, name,
-			    key_count(fd));
-		kbds[nkbd++] = fd;
+		kbd_add(path, 1);
 	}
-	if (!nkbd) {
-		say("mkkey: no keyboard found under /dev/input");
-		return -1;
-	}
-	return 0;
 }
 
 /*
@@ -821,12 +876,8 @@ static int cmd_rx(int secs)
 
 static int cmd_run(void)
 {
-	struct pollfd pfd[MAX_KBDS + 1];
 	struct sigaction sa;
-	int nfd = 0, srv_idx = -1, i;
-
-	if (find_keyboards(opt_dev) < 0)
-		return 1;
+	int srv_idx, i;
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = on_signal;
@@ -841,27 +892,39 @@ static int cmd_run(void)
 		say("mkkey: socket %s: %s (control disabled)", opt_sock,
 		    strerror(errno));
 
-	/* Connect lazily: the bridge may still be starting, and a connection
-	 * that is never used must not exist at all. */
-	if (opt_grab_on_start)
+	/*
+	 * Hot-plug: the keyboard may not be attached yet when the service
+	 * starts, or it may be unplugged and come back as another event
+	 * node.  Never exit because none was found; rescan on every timeout
+	 * and whenever an open node errors out or disappears.
+	 */
+	scan_keyboards();
+	if (!nkbd)
+		say("mkkey: no keyboard yet, waiting");
+	if (opt_grab_on_start && nkbd)
 		set_grab(1);
 
-	for (i = 0; i < nkbd; i++) {
-		pfd[nfd].fd = kbds[i];
-		pfd[nfd++].events = POLLIN;
-	}
-	if (srv >= 0) {
-		srv_idx = nfd;
-		pfd[nfd].fd = srv;
-		pfd[nfd++].events = POLLIN;
-	}
-
 	for (;;) {
+		struct pollfd pfd[MAX_KBDS + 2];
 		struct input_event ev[16];
+		int nfd = 0, rc, rescan = 0;
 		ssize_t n;
 		size_t j;
 
-		if (poll(pfd, (nfds_t)nfd, 500) < 0) {
+		for (i = 0; i < nkbd; i++) {
+			pfd[nfd].fd = kbds[i];
+			pfd[nfd].events = POLLIN;
+			nfd++;
+		}
+		srv_idx = -1;
+		if (srv >= 0) {
+			srv_idx = nfd;
+			pfd[nfd].fd = srv;
+			pfd[nfd].events = POLLIN;
+			nfd++;
+		}
+		rc = poll(pfd, (nfds_t)nfd, 500);
+		if (rc < 0) {
 			if (errno == EINTR)
 				continue;
 			die("poll");
@@ -874,7 +937,20 @@ static int cmd_run(void)
 		}
 		if (srv_idx >= 0 && (pfd[srv_idx].revents & POLLIN))
 			sock_handle();
-		for (i = 0; i < nkbd; i++) {
+
+		if (rc == 0) {
+			scan_keyboards();
+			continue;
+		}
+
+		/* Walk backwards: removing a node shifts the ones after it. */
+		for (i = nkbd - 1; i >= 0; i--) {
+			if (pfd[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+				say("mkkey: %s disconnected", kbd_path[i]);
+				kbd_remove(i);
+				rescan = 1;
+				continue;
+			}
 			if (!(pfd[i].revents & POLLIN))
 				continue;
 
@@ -882,11 +958,22 @@ static int cmd_run(void)
 			if (n < 0) {
 				if (errno == EINTR || errno == EAGAIN)
 					continue;
-				die("read keyboard");
+				say("mkkey: read %s: %s", kbd_path[i],
+				    strerror(errno));
+				kbd_remove(i);
+				rescan = 1;
+				continue;
+			}
+			if (n == 0) {
+				kbd_remove(i);
+				rescan = 1;
+				continue;
 			}
 			for (j = 0; j < (size_t)n / sizeof(ev[0]); j++)
 				handle_event(&ev[j]);
 		}
+		if (rescan)
+			scan_keyboards();
 	}
 
 	set_grab(0);
