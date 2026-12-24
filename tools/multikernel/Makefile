@@ -271,6 +271,9 @@ board-dtbs:
 # The binary is placed in board/kerf and picked up by mk_rebuild_all.sh.
 host-tools:
 	$(CC) -static -O2 -Wall -g -o $(BOARD)/kerf $(BOARD)/kerf.c
+	@file $(BOARD)/kerf | grep -q 'RISC-V' || { \
+		echo "error: kerf is not RISC-V; pass CROSS_COMPILE=riscv64-linux-gnu-" >&2; \
+		exit 1; }
 	@echo "built $(BOARD)/kerf"
 
 # inside the spawn instance, out of the initramfs.
