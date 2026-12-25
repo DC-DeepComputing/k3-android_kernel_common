@@ -268,7 +268,7 @@ board-dtbs:
 # kerf: minimal static riscv64 userspace for the multikernel kexec/reboot ABI.
 # Built from source instead of depending on a scratch-tree binary; static so
 # it runs before the spawn instance has any dynamic loader available.
-# The binary is placed in board/kerf and picked up by mk_rebuild_all.sh.
+# The binary is placed in board/kerf and staged into the vendor image.
 host-tools:
 	$(CC) -static -O2 -Wall -g -o $(BOARD)/kerf $(BOARD)/kerf.c
 	@file $(BOARD)/kerf | grep -q 'RISC-V' || { \

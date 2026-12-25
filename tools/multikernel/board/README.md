@@ -37,7 +37,7 @@ toolchain build.
 
 ## Deploy
 
-`mk_rebuild_all.sh` stages the clean-built `Image`, `initramfs.cpio.gz`,
+The clean build stages `Image`, `initramfs.cpio.gz`,
 `kerf`, `baseline.dtb`, `instance-create.dtbo` into
 `device/rise/common/multikernel/prebuilt/` and syncs `mk_up.sh` to
 `device/rise/spacemit/k3/mk_up.sh`.  AOSP's `PRODUCT_COPY_FILES` and
