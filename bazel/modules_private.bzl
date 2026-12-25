@@ -173,6 +173,8 @@ _K3_RISCV64_MODULES_LIST = [
     "drivers/net/wireless/intel/iwlwifi/mvm/iwlmvm.ko",
     "drivers/net/wireless/mediatek/mt76/mt76-connac-lib.ko",
     "drivers/net/wireless/mediatek/mt76/mt76.ko",
+    "drivers/net/wireless/mediatek/mt76/mt7921/mt7921-common.ko",
+    "drivers/net/wireless/mediatek/mt76/mt7921/mt7921e.ko",
     "drivers/net/wireless/mediatek/mt76/mt7925/mt7925-common.ko",
     "drivers/net/wireless/mediatek/mt76/mt7925/mt7925e.ko",
     "drivers/net/wireless/mediatek/mt76/mt792x-lib.ko",

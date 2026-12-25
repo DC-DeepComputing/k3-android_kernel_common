@@ -27,9 +27,20 @@ BZ = WS + "/bazel-bin/common/kernel_riscv64_k3"
 P = BASE + "/android/device/rise/spacemit/kernel/mainline"
 ACTIVE_DIRS = ("ramdisk", "vendor_dlkm", "system_dlkm")
 
-# Modules enabled by k3_defconfig for the M.2 Intel AX210 card, picked up by
-# BOARD_VENDOR_KERNEL_MODULES' wildcard without committing prebuilt .ko blobs.
-EXTRA_VENDOR_MODULES = ("iwlwifi.ko", "iwlmvm.ko")
+# Modules enabled by k3_defconfig for the M.2 Wi-Fi cards (Intel AX200/AX210
+# and MediaTek MT7922/MT7925E), picked up by BOARD_VENDOR_KERNEL_MODULES'
+# wildcard without committing prebuilt .ko blobs.
+EXTRA_VENDOR_MODULES = (
+    "iwlwifi.ko",
+    "iwlmvm.ko",
+    "mt76.ko",
+    "mt76-connac-lib.ko",
+    "mt792x-lib.ko",
+    "mt7921-common.ko",
+    "mt7921e.ko",
+    "mt7925-common.ko",
+    "mt7925e.ko",
+)
 
 WANTED_NAMES = (
     "Image", "Image.gz", "Image.lz4", "System.map",
